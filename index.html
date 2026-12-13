@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#5bb2ff" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Magic Tiles Studio</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div id="app">
+
+    <!-- ==================== SCREEN 1: HOME & LIBRARY ==================== -->
+    <section id="screen-home" class="screen active">
+      <header class="home-header">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <span></span><span></span><span></span><span></span>
+          </div>
+          <div>
+            <h1>MAGIC TILES</h1>
+            <p class="brand-sub">LOCAL AUDIO MASTERING ENGINE</p>
+          </div>
+        </div>
+        <button id="btn-open-calibrate" class="icon-pill" title="Audio Latency Calibration">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="12" cy="12" r="9"></circle>
+            <polyline points="12 7 12 12 15.5 14"></polyline>
+          </svg>
+          <span id="home-offset-badge">0ms</span>
+        </button>
+      </header>
+
+      <main class="home-content">
+        <!-- Upload Card -->
+        <div class="upload-card">
+          <input
+            type="file"
+            id="audio-file-input"
+            accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg,.aac,.opus"
+            hidden
+          />
+          <button id="btn-pick-song" class="btn-primary-hero">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.4">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+            <span>LOAD LOCAL SONG</span>
+          </button>
+          <p class="upload-hint">MP3, FLAC, WAV, M4A, OGG • Analyzed 100% Offline on Device</p>
+        </div>
+
+        <!-- Gameplay Settings Strip -->
+        <div class="settings-card">
+          <div class="setting-row">
+            <span class="setting-label">Difficulty</span>
+            <div class="pill-group" id="difficulty-group">
+              <button class="pill diff-pill" data-diff="normal">Normal</button>
+              <button class="pill diff-pill active" data-diff="hard">Hard</button>
+              <button class="pill diff-pill" data-diff="expert">Expert</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <span class="setting-label">Ruleset</span>
+            <div class="pill-group" id="mode-group">
+              <button class="pill mode-pill active" data-mode="rhythm">Magic Tiles</button>
+              <button class="pill mode-pill" data-mode="classic">Classic PT2</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <span class="setting-label">Tempo Grid</span>
+            <div class="pill-group" id="tempo-group">
+              <button class="pill tempo-pill" data-tempo="0.5">0.5×</button>
+              <button class="pill tempo-pill active" data-tempo="1">Auto</button>
+              <button class="pill tempo-pill" data-tempo="2">2×</button>
+            </div>
+          </div>
+
+          <div class="setting-row toggle-row">
+            <label class="toggle-item">
+              <input type="checkbox" id="chk-stem-duck" checked />
+              <span>Lead-Duck on Miss</span>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="chk-particles" checked />
+              <span>FX &amp; Notes</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Saved / Mastered Library -->
+        <div class="library-section">
+          <div class="library-head">
+            <h2>MASTERED SONGS</h2>
+            <span id="library-count" class="count-badge">0</span>
+          </div>
+          <div id="song-library-list" class="song-list">
+            <div class="empty-library">
+              <p>No songs mastered yet.</p>
+              <span>Tap <strong>LOAD LOCAL SONG</strong> above to build your first beatmap.</span>
+            </div>
+          </div>
+        </div>
+      </main>
+    </section>
+
+    <!-- ==================== SCREEN 2: OFFLINE MASTERING ==================== -->
+    <section id="screen-mastering" class="screen">
+      <div class="master-card">
+        <div class="master-badge">OFFLINE 7-STAGE MASTERING</div>
+        <h2 id="master-song-title" class="master-title">Analyzing Song...</h2>
+
+        <div class="progress-ring-wrap">
+          <div class="progress-bar-track">
+            <div id="master-progress-fill" class="progress-bar-fill"></div>
+          </div>
+          <div class="progress-meta">
+            <span id="master-stage-label">Decoding audio stream...</span>
+            <strong id="master-progress-pct">0%</strong>
+          </div>
+        </div>
+
+        <ul id="master-stages-list" class="stage-list">
+          <li data-stage="1"><span class="dot"></span>1. Stereo STFT &amp; Mid-Side / HPSS Separation</li>
+          <li data-stage="2"><span class="dot"></span>2. Variable-Tempo Beat &amp; Downbeat DP Tracking</li>
+          <li data-stage="3"><span class="dot"></span>3. Macro Song Structure (Intro / Verse / Chorus)</li>
+          <li data-stage="4"><span class="dot"></span>4. Vocal Pitch, Rap Syllables &amp; Drum Salience</li>
+          <li data-stage="5"><span class="dot"></span>5. Zero-Gap Beat Geometry &amp; Long-Tile Sustains</li>
+          <li data-stage="6"><span class="dot"></span>6. Minimax Viterbi 4-Lane Ergonomic Choreography</li>
+          <li data-stage="7"><span class="dot"></span>7. Automated Phase-Anchor QA &amp; Self-Repair</li>
+        </ul>
+
+        <button id="btn-cancel-master" class="btn-ghost">Cancel</button>
+      </div>
+    </section>
+
+    <!-- ==================== SCREEN 3: GAMEPLAY ==================== -->
+    <section id="screen-game" class="screen">
+      <canvas id="game-canvas"></canvas>
+
+      <button id="btn-pause" class="game-pause-btn" aria-label="Pause Game">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+          <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+          <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+        </svg>
+      </button>
+
+      <!-- Tap-to-Start Curtain (Unlocks Mobile Web Audio) -->
+      <div id="tap-to-start-overlay" class="start-overlay">
+        <div class="start-card">
+          <span id="start-diff-badge" class="start-pill">HARD • MAGIC TILES</span>
+          <h2 id="start-song-title">Song Title</h2>
+          <p id="start-song-stats">120 BPM • 4.0 TPS • 0 Notes</p>
+          <div class="start-pulse-btn">TAP ANYWHERE TO START</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== MODAL 1: PAUSE ==================== -->
+    <div id="modal-pause" class="modal hidden">
+      <div class="modal-card">
+        <h3>PAUSED</h3>
+        <div class="quick-offset-box">
+          <span>Audio Sync Offset</span>
+          <div class="offset-stepper">
+            <button id="btn-offset-minus" class="step-btn">-10ms</button>
+            <strong id="pause-offset-val">0 ms</strong>
+            <button id="btn-offset-plus" class="step-btn">+10ms</button>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-resume" class="btn-primary">RESUME</button>
+          <button id="btn-restart-pause" class="btn-secondary">RESTART</button>
+          <button id="btn-quit-pause" class="btn-ghost">BACK TO LIBRARY</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL 2: RESULTS ==================== -->
+    <div id="modal-results" class="modal hidden">
+      <div class="modal-card results-card">
+        <h3 id="res-title">STAGE CLEAR!</h3>
+        <div id="res-badges" class="res-badges"></div>
+
+        <div class="res-big-score">
+          <span>SCORE</span>
+          <strong id="res-score">0</strong>
+        </div>
+
+        <div class="res-metrics">
+          <div class="metric">
+            <span>ACCURACY</span>
+            <strong id="res-accuracy">100%</strong>
+          </div>
+          <div class="metric">
+            <span>MAX COMBO</span>
+            <strong id="res-max-combo">0</strong>
+          </div>
+        </div>
+
+        <div class="res-breakdown">
+          <div class="b-item perfect"><span>PERFECT</span><b id="res-perfect">0</b></div>
+          <div class="b-item great"><span>GREAT</span><b id="res-great">0</b></div>
+          <div class="b-item cool"><span>COOL</span><b id="res-cool">0</b></div>
+          <div class="b-item miss"><span>MISS</span><b id="res-miss">0</b></div>
+        </div>
+
+        <p id="res-chart-meta" class="chart-meta-line"></p>
+
+        <div class="modal-actions">
+          <button id="btn-retry" class="btn-primary">PLAY AGAIN</button>
+          <button id="btn-back-home" class="btn-secondary">SONG LIBRARY</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== MODAL 3: LATENCY CALIBRATION ==================== -->
+    <div id="modal-calibrate" class="modal hidden">
+      <div class="modal-card">
+        <h3>AUDIO SYNC CALIBRATION</h3>
+        <p class="cal-desc">
+          Use this if you play with Bluetooth earbuds or feel tiles hit slightly early/late.
+        </p>
+        <div class="cal-hw-box">
+          Detected Hardware Latency: <strong id="cal-hw-latency">-- ms</strong>
+        </div>
+
+        <div class="cal-slider-wrap">
+          <div class="cal-slider-head">
+            <span>Manual Offset</span>
+            <strong id="cal-value">0 ms</strong>
+          </div>
+          <input type="range" id="cal-slider" min="-250" max="250" step="5" value="0" />
+          <div class="cal-slider-labels">
+            <span>-250ms (Earlier)</span>
+            <span>0ms</span>
+            <span>+250ms (Later)</span>
+          </div>
+        </div>
+
+        <div class="cal-tap-zone">
+          <button id="btn-cal-start" class="btn-secondary">START METRONOME TEST</button>
+          <button id="btn-cal-tap" class="btn-cal-tap hidden">TAP ON THE BEEP</button>
+          <p id="cal-tap-status" class="cal-status">Tap 8 beats in sync with the 1 kHz click</p>
+        </div>
+
+        <div class="modal-actions">
+          <button id="btn-cal-close" class="btn-primary">SAVE &amp; CLOSE</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
