@@ -1,29 +1,24 @@
 /**
  * Magic Tiles Studio — Pixel-Accurate Magic Tiles 3 Canvas Renderer
  *
- * Implements:
- *  - 2-Phase Dynamic Background crossfade:
- *      Phase 0 (Intro/Verse/Bridge): Sky-blue -> periwinkle -> lavender-violet + drifting glass diamonds
- *      Phase 1 (Chorus/Drop):        Hot pink -> magenta -> deep violet + floating translucent music notes
- *  - Crisp 4-column dividers & glowing horizontal judgment bar
- *  - Flush zero-gap jet-black Normal & Double tiles, frosted translucent gray hit-state with thumb dot
- *  - Long Tiles with bottom hollow white circle, vertical guide line & rising glowing electric-cyan dome
- *  - Top 3-Star + Flag + 3-Crown golden progress bar, bold popping score counter
- *  - PERFECT (pink->peach->gold gradient + white crystal triangle shards + ×N combo),
- *    GREAT (electric cyan + glints), COOL (aqua-mint + confetti glints)
- *  - Crimson fail-flash rollback & wrong-lane red block
+ * Includes:
+ *  - 2-Phase Dynamic Background crossfade (Blue/Violet Diamonds -> Pink/Magenta Notes)
+ *  - Flush zero-gap jet-black Normal & Double tiles, frosted gray hit-state with thumb dot
+ *  - Long Tiles with hollow white circle, centered guide line & rising cyan liquid dome
+ *  - Top 3-Star + Flag + 3-Crown golden progress track + live Endless speed badge
+ *  - Magic Tiles 3 "ENDLESS" interlude banner with countdown bar & Crown "SPEED UP!" popups
  */
 
 const PHASE0_STOPS = [
-  [106, 198, 255], // Top-left sky blue
-  [118, 152, 255], // Mid periwinkle
-  [184, 108, 255]  // Bottom-right lavender-violet
+  [106, 198, 255],
+  [118, 152, 255],
+  [184, 108, 255]
 ];
 
 const PHASE1_STOPS = [
-  [255, 122, 217], // Top-left bright pink
-  [234, 102, 216], // Mid magenta-orchid
-  [152, 78, 224]   // Bottom-right vivid purple
+  [255, 122, 217],
+  [234, 102, 216],
+  [152, 78, 224]
 ];
 
 export class MagicTilesRenderer {
@@ -40,19 +35,16 @@ export class MagicTilesRenderer {
 
     this.particlesEnabled = true;
 
-    // Animated visual state
-    this.phaseBlend = 0; // 0 = blue/violet, 1 = pink/magenta
+    this.phaseBlend = 0;
     this.bgTime = 0;
     this.scorePop = 0;
     this.hitLineFlash = 0;
     this.laneGlows = new Float32Array(4);
 
-    // Ambient floating shapes
     this.diamonds = [];
     this.musicNotes = [];
     this.sparkles = [];
 
-    // Active gameplay FX pools
     this.shards = [];
     this.ripples = [];
     this.judgmentPopup = null;
@@ -94,7 +86,6 @@ export class MagicTilesRenderer {
   }
 
   _initAmbientProps() {
-    // Large geometric translucent glass diamonds drifting slowly in background
     this.diamonds = [];
     for (let i = 0; i < 8; i++) {
       this.diamonds.push({
@@ -107,7 +98,6 @@ export class MagicTilesRenderer {
       });
     }
 
-    // Translucent floating music notes (visible during Phase 1 chorus/drops)
     const glyphs = ['♪', '♫', '♪', '♬'];
     this.musicNotes = [];
     for (let i = 0; i < 10; i++) {
@@ -124,7 +114,6 @@ export class MagicTilesRenderer {
       });
     }
 
-    // Subtle tiny bokeh glints
     this.sparkles = [];
     for (let i = 0; i < 18; i++) {
       this.sparkles.push({
@@ -137,7 +126,6 @@ export class MagicTilesRenderer {
     }
   }
 
-  /* ==================== COORDINATE PROJECTION ==================== */
   beatToY(beat, currentBeat, baseBeats) {
     return this.hitLineY - ((beat - currentBeat) / baseBeats) * this.unitTileHeight;
   }
@@ -157,7 +145,6 @@ export class MagicTilesRenderer {
     };
   }
 
-  /* ==================== FEEDBACK SPAWNERS ==================== */
   triggerScorePop() {
     this.scorePop = 1.0;
   }
@@ -195,7 +182,6 @@ export class MagicTilesRenderer {
           color: grade === 'PERFECT' ? '#ffffff' : grade === 'GREAT' ? '#4de0ff' : '#52ffd5'
         });
 
-        // Glass triangle shards exploding around judgment popup & hit point
         const popupX = this.width * 0.5;
         const popupY = this.height * 0.215;
 
@@ -222,7 +208,6 @@ export class MagicTilesRenderer {
           });
         }
 
-        // Small hit-line burst sparks at thumb lane
         for (let i = 0; i < 6; i++) {
           const angle = -Math.PI * Math.random();
           const speed = 60 + Math.random() * 90;
@@ -252,16 +237,13 @@ export class MagicTilesRenderer {
     };
   }
 
-  /* ==================== MAIN FRAME RENDER ==================== */
   render(state, dtSec) {
     const dt = Math.min(0.05, Math.max(0.001, dtSec || 0.016));
-    this.bgTime += dt;
+    this.bgTime += dt * (state.playbackRate || 1.0);
 
-    // Smooth crossfade between Phase 0 (Blue/Violet) and Phase 1 (Pink/Magenta)
     const targetPhase = state.sectionPhase ? 1 : 0;
     this.phaseBlend += (targetPhase - this.phaseBlend) * Math.min(1, dt * 2.2);
 
-    // Decay HUD & lane pulses
     this.scorePop = Math.max(0, this.scorePop - dt * 5.2);
     this.hitLineFlash = Math.max(0, this.hitLineFlash - dt * 3.8);
     for (let i = 0; i < 4; i++) {
@@ -270,38 +252,29 @@ export class MagicTilesRenderer {
 
     const ctx = this.ctx;
 
-    // 1. Dynamic 2-Phase Diagonal Gradient Backdrop
-    this._drawBackground(ctx, dt);
-
-    // 2. Vertical Lane Grid & Active Touch Columns
+    this._drawBackground(ctx, dt, state.playbackRate || 1.0);
     this._drawLanes(ctx);
-
-    // 3. Luminous Horizontal Judgment Line
     this._drawJudgmentLine(ctx, state.mode);
 
-    // 4. Tiles (Flush Zero-Gap Normal, Double & Liquid-Fill Long Tiles)
     if (state.chart && state.tiles) {
       this._drawTiles(ctx, state);
     }
 
-    // 5. Wrong-Lane Red Fail Tile (if tapped empty lane)
     if (this.wrongTileFlash) {
       this.wrongTileFlash.age += dt;
       this._drawWrongTileFlash(ctx);
     }
 
-    // 6. Tap Ripples & Glass Shards
     if (this.particlesEnabled) {
       this._updateAndDrawEffects(ctx, dt);
     }
 
-    // 7. Top Magic Tiles 3 HUD (3-Star + Flag + 3-Crown Progress Bar, Score, Judgment Popup)
     this._drawProgressHUD(ctx, state);
     this._drawScoreAndJudgment(ctx, state, dt);
+    this._drawEndlessAndSpeedBanners(ctx, state);
   }
 
-  /* ==================== LAYER 1: 2-PHASE BACKGROUND ==================== */
-  _drawBackground(ctx, dt) {
+  _drawBackground(ctx, dt, speedMult) {
     const w = this.width;
     const h = this.height;
     const b = this.phaseBlend;
@@ -317,17 +290,15 @@ export class MagicTilesRenderer {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
-    // Soft central diagonal glow ribbon
     const sheen = ctx.createRadialGradient(w * 0.45, h * 0.36, 10, w * 0.45, h * 0.36, w * 0.95);
     sheen.addColorStop(0, `rgba(255,255,255,${0.16 + b * 0.06})`);
     sheen.addColorStop(1, 'rgba(255,255,255,0)');
     ctx.fillStyle = sheen;
     ctx.fillRect(0, 0, w, h);
 
-    // Drifting translucent geometric glass diamonds
     ctx.save();
     for (const d of this.diamonds) {
-      d.y += d.speedY * dt;
+      d.y += d.speedY * speedMult * dt;
       if (d.y > 1.25) {
         d.y = -0.25;
         d.x = Math.random();
@@ -351,13 +322,12 @@ export class MagicTilesRenderer {
     }
     ctx.restore();
 
-    // Floating translucent music notes (fade in during Chorus / Drop phase)
     if (this.particlesEnabled && b > 0.04) {
       ctx.save();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       for (const n of this.musicNotes) {
-        n.y -= n.speedY * dt;
+        n.y -= n.speedY * speedMult * dt;
         if (n.y < -0.1) {
           n.y = 1.1;
           n.x = 0.06 + Math.random() * 0.88;
@@ -375,11 +345,10 @@ export class MagicTilesRenderer {
       ctx.restore();
     }
 
-    // Subtle bokeh sparkles
     if (this.particlesEnabled) {
       ctx.save();
       for (const s of this.sparkles) {
-        s.y += s.speedY * dt;
+        s.y += s.speedY * speedMult * dt;
         if (s.y > 1.04) {
           s.y = -0.04;
           s.x = Math.random();
@@ -394,20 +363,17 @@ export class MagicTilesRenderer {
     }
   }
 
-  /* ==================== LAYER 2: LANES & TOUCH BEAMS ==================== */
   _drawLanes(ctx) {
     const w = this.width;
     const h = this.height;
     const lw = this.laneWidth;
 
-    // Subtle bottom hit-zone tint below judgment line
     const botGrad = ctx.createLinearGradient(0, this.hitLineY, 0, h);
     botGrad.addColorStop(0, 'rgba(255,255,255,0.08)');
     botGrad.addColorStop(1, 'rgba(25,14,55,0.12)');
     ctx.fillStyle = botGrad;
     ctx.fillRect(0, this.hitLineY, w, h - this.hitLineY);
 
-    // Per-lane soft vertical touch glow when tapped/held
     for (let i = 0; i < 4; i++) {
       const g = this.laneGlows[i];
       if (g > 0.01) {
@@ -420,7 +386,6 @@ export class MagicTilesRenderer {
       }
     }
 
-    // Crisp 1px vertical lane dividers
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -432,14 +397,12 @@ export class MagicTilesRenderer {
     ctx.stroke();
   }
 
-  /* ==================== LAYER 3: JUDGMENT LINE ==================== */
   _drawJudgmentLine(ctx, mode) {
     const w = this.width;
     const y = this.hitLineY;
     const alphaBoost = this.hitLineFlash * 0.25;
     const baseAlpha = mode === 'classic' ? 0.35 : 0.85;
 
-    // Soft vertical glow around line
     const glowH = 18 + this.hitLineFlash * 10;
     const g = ctx.createLinearGradient(0, y - glowH, 0, y + glowH);
     g.addColorStop(0, 'rgba(255,255,255,0)');
@@ -448,12 +411,10 @@ export class MagicTilesRenderer {
     ctx.fillStyle = g;
     ctx.fillRect(0, y - glowH, w, glowH * 2);
 
-    // Core crisp horizontal line
     ctx.fillStyle = `rgba(255,255,255,${Math.min(1, baseAlpha + alphaBoost)})`;
     ctx.fillRect(0, y - 1, w, 2);
   }
 
-  /* ==================== LAYER 4: TILES ==================== */
   _drawTiles(ctx, state) {
     const { tiles, currentBeat, chart, failState } = state;
     const baseBeats = chart.baseBeats || 0.5;
@@ -466,7 +427,6 @@ export class MagicTilesRenderer {
       const yBottom = this.beatToY(tile.startBeat, currentBeat, baseBeats);
       const yTop = this.beatToY(tile.endBeat, currentBeat, baseBeats);
 
-      // Cull offscreen tiles quickly
       if (yBottom < -40 || yTop > h + 40) continue;
 
       const x = tile.lane * lw + padX;
@@ -495,7 +455,6 @@ export class MagicTilesRenderer {
     }
 
     if (tile.state === 'hit') {
-      // Frosted translucent slate-gray cleared tile (matching reference frames 00:08 & 00:24)
       ctx.fillStyle = 'rgba(54, 48, 82, 0.40)';
       ctx.fillRect(x, yTop, tw, th);
 
@@ -503,7 +462,6 @@ export class MagicTilesRenderer {
       ctx.lineWidth = 1;
       ctx.strokeRect(x + 0.5, yTop + 0.5, tw - 1, th - 1);
 
-      // Crisp circular thumb-landing dot
       const dotX = x + tw * (tile.tapRelX ?? 0.5);
       const dotY = yTop + th * (tile.tapRelY ?? 0.55);
       ctx.fillStyle = 'rgba(235, 240, 255, 0.72)';
@@ -516,15 +474,12 @@ export class MagicTilesRenderer {
       return;
     }
 
-    // Active Jet-Black Tile (#000000) with crisp subtle top specular line
     ctx.fillStyle = '#000000';
     ctx.fillRect(x, yTop, tw, th);
 
-    // Subtle dark-slate inner highlight along top seam so stacked tiles stay readable
     ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
     ctx.fillRect(x, yTop, tw, 1.5);
 
-    // Double tile subtle side-link indicator dots near center edges for quick 2-thumb readability
     if (tile.type === 'double') {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
       ctx.fillRect(x + tw * 0.22, yTop + th - 6, tw * 0.56, 2.5);
@@ -544,7 +499,6 @@ export class MagicTilesRenderer {
       return;
     }
 
-    // Outer Long-Tile base shell
     if (tile.state === 'hit') {
       ctx.fillStyle = 'rgba(54, 48, 82, 0.36)';
       ctx.fillRect(x, yTop, tw, th);
@@ -557,7 +511,6 @@ export class MagicTilesRenderer {
       ctx.fillRect(x, yTop, tw, th);
     }
 
-    // Rising glowing electric-cyan liquid dome while holding or completed
     const fillFrac = Math.max(0, Math.min(1, tile.holdProgress || 0));
     if (fillFrac > 0.01) {
       const fillH = Math.max(24, th * fillFrac);
@@ -588,7 +541,6 @@ export class MagicTilesRenderer {
       ctx.fillStyle = liqGrad;
       ctx.fill();
 
-      // Bright luminous rim on rising liquid cap
       if (tile.state === 'holding') {
         ctx.strokeStyle = 'rgba(215, 252, 255, 0.9)';
         ctx.lineWidth = 2.5;
@@ -597,7 +549,6 @@ export class MagicTilesRenderer {
       ctx.restore();
     }
 
-    // Vertical centered white track line & hollow bottom head ring
     const guideAlpha = tile.state === 'hit' ? 0.35 : 0.92;
     ctx.strokeStyle = `rgba(255, 255, 255, ${guideAlpha})`;
     ctx.lineWidth = 2.5;
@@ -606,7 +557,6 @@ export class MagicTilesRenderer {
     ctx.lineTo(cx, Math.min(circleY - circleR, lineTopY));
     ctx.stroke();
 
-    // Small top cap dot on guide line
     if (lineTopY < circleY - circleR - 6) {
       ctx.fillStyle = `rgba(255, 255, 255, ${guideAlpha})`;
       ctx.beginPath();
@@ -614,7 +564,6 @@ export class MagicTilesRenderer {
       ctx.fill();
     }
 
-    // Hollow white circle at bottom head (fills glowingly when actively held)
     ctx.beginPath();
     ctx.arc(cx, circleY, circleR, 0, Math.PI * 2);
     if (tile.state === 'holding') {
@@ -642,9 +591,7 @@ export class MagicTilesRenderer {
     ctx.strokeRect(x + 1, yTop + 1, tw - 2, th - 2);
   }
 
-  /* ==================== LAYER 6: RIPPLES & SHARDS ==================== */
   _updateAndDrawEffects(ctx, dt) {
-    // Expanding tap ripples
     for (let i = this.ripples.length - 1; i >= 0; i--) {
       const r = this.ripples[i];
       r.age += dt;
@@ -665,7 +612,6 @@ export class MagicTilesRenderer {
       ctx.restore();
     }
 
-    // Exploding glass triangle & diamond shards
     for (let i = this.shards.length - 1; i >= 0; i--) {
       const p = this.shards[i];
       p.age += dt;
@@ -706,16 +652,14 @@ export class MagicTilesRenderer {
     }
   }
 
-  /* ==================== LAYER 7: MAGIC TILES 3 HUD ==================== */
   _drawProgressHUD(ctx, state) {
     const w = this.width;
     const barY = Math.max(30, this.height * 0.056);
     const leftX = 24;
-    const rightX = w - 64; // Leaves room for top-right pause button
+    const rightX = w - 64;
     const barW = Math.max(140, rightX - leftX);
     const progress = Math.max(0, Math.min(1, state.progress || 0));
 
-    // Track line background
     ctx.save();
     ctx.lineCap = 'round';
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
@@ -725,7 +669,6 @@ export class MagicTilesRenderer {
     ctx.lineTo(rightX, barY);
     ctx.stroke();
 
-    // Glowing golden fill bar
     if (progress > 0.002) {
       const fillX = leftX + barW * progress;
       const fillGrad = ctx.createLinearGradient(leftX, barY, fillX, barY);
@@ -739,7 +682,6 @@ export class MagicTilesRenderer {
       ctx.lineTo(fillX, barY);
       ctx.stroke();
 
-      // Luminous comet tip
       const tipGlow = ctx.createRadialGradient(fillX, barY, 1, fillX, barY, 12);
       tipGlow.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
       tipGlow.addColorStop(0.45, 'rgba(255, 214, 70, 0.65)');
@@ -750,17 +692,15 @@ export class MagicTilesRenderer {
       ctx.fill();
     }
 
-    // 6 Milestone Nodes: 3 Stars (0.16, 0.33, 0.50) + 3 Crowns (0.67, 0.83, 1.0)
     const stars = state.stars || 0;
     const crowns = state.crowns || 0;
-    const nodeFracs = [0.16, 0.33, 0.50, 0.67, 0.83, 0.99];
+    const nodeFracs = [0.165, 0.33, 0.50, 0.665, 0.83, 0.99];
 
     for (let i = 0; i < 6; i++) {
       const nx = leftX + barW * nodeFracs[i];
       if (i < 3) {
         const earned = stars >= i + 1;
         this._drawStarIcon(ctx, nx, barY, 9.5, earned);
-        // Small white pennant flag beneath the 3rd star (classic Magic Tiles 3 landmark)
         if (i === 2) {
           this._drawFlagMarker(ctx, nx, barY + 13);
         }
@@ -769,6 +709,29 @@ export class MagicTilesRenderer {
         this._drawCrownIcon(ctx, nx, barY, 9.5, earned);
       }
     }
+
+    // Live Endless speed pill under left edge of bar once speed > 1.0x
+    if ((state.lap || 0) >= 1) {
+      const rate = state.playbackRate || 1.15;
+      const badgeText = `ENDLESS ${rate.toFixed(2)}×`;
+      ctx.font = '800 11px "Titillium Web", -apple-system, sans-serif';
+      const tw = ctx.measureText(badgeText).width + 16;
+      const bx = leftX;
+      const by = barY + 16;
+
+      ctx.fillStyle = 'rgba(12, 14, 28, 0.52)';
+      this._roundRect(ctx, bx, by, tw, 20, 10);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 216, 71, 0.65)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffe26a';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeText, bx + 8, by + 10.5);
+    }
+
     ctx.restore();
   }
 
@@ -844,7 +807,6 @@ export class MagicTilesRenderer {
     const cx = this.width * 0.5;
     const scoreY = Math.max(96, this.height * 0.145);
 
-    // Bold Centered Score Counter with spring pop
     const scale = 1 + this.scorePop * 0.14;
     ctx.save();
     ctx.translate(cx, scoreY);
@@ -859,7 +821,6 @@ export class MagicTilesRenderer {
     ctx.fillText(String(state.score || 0), 0, 0);
     ctx.restore();
 
-    // Animated PERFECT / GREAT / COOL Popup + ×N Combo
     if (this.judgmentPopup) {
       const jp = this.judgmentPopup;
       jp.age += dt;
@@ -869,7 +830,6 @@ export class MagicTilesRenderer {
       }
 
       const t = jp.age / jp.duration;
-      // Snappy spring-in (0..0.18), steady hold, clean fade-out (0.72..1.0)
       let popScale = 1.0;
       if (t < 0.14) {
         popScale = 0.65 + (t / 0.14) * 0.48;
@@ -890,14 +850,12 @@ export class MagicTilesRenderer {
       ctx.font = `900 ${fontSize}px "Titillium Web", -apple-system, BlinkMacSystemFont, sans-serif`;
       ctx.lineJoin = 'round';
 
-      // Crisp white outer stroke + subtle glow
       ctx.shadowColor = 'rgba(255, 255, 255, 0.65)';
       ctx.shadowBlur = 10;
       ctx.lineWidth = 5;
       ctx.strokeStyle = '#ffffff';
       ctx.strokeText(jp.grade, 0, 0);
 
-      // Grade-specific inner gradient fill matching Magic Tiles 3
       const textGrad = ctx.createLinearGradient(-70, -16, 70, 18);
       if (jp.grade === 'PERFECT') {
         textGrad.addColorStop(0, '#ff5cc8');
@@ -915,7 +873,6 @@ export class MagicTilesRenderer {
       ctx.fillStyle = textGrad;
       ctx.fillText(jp.grade, 0, 0);
 
-      // Combo badge "× N" slightly below-right (shown when combo >= 2)
       if (jp.combo >= 2) {
         ctx.font = `800 ${Math.round(fontSize * 0.68)}px "Titillium Web", -apple-system, sans-serif`;
         ctx.fillStyle = '#ffffff';
@@ -926,6 +883,119 @@ export class MagicTilesRenderer {
 
       ctx.restore();
     }
+  }
+
+  /* ==================== ENDLESS INTERLUDE & CROWN SPEED BANNERS ==================== */
+  _drawEndlessAndSpeedBanners(ctx, state) {
+    const cx = this.width * 0.5;
+
+    // 1. Full-Width Magic Tiles 3 "ENDLESS" Black Plate during post-3-Star / lap gap
+    if (state.interlude) {
+      const il = state.interlude;
+      const frac = Math.max(0, Math.min(1, il.elapsed / Math.max(0.1, il.duration)));
+      const remSec = Math.max(1, Math.ceil(il.duration - il.elapsed));
+
+      // Smooth fade-in and fade-out
+      let alpha = 1;
+      if (il.elapsed < 0.35) alpha = il.elapsed / 0.35;
+      else if (il.duration - il.elapsed < 0.35) alpha = Math.max(0, (il.duration - il.elapsed) / 0.35);
+
+      const plateH = 132;
+      const plateY = this.height * 0.46 - plateH * 0.5;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // Iconic sleek dark horizontal plate
+      const plateGrad = ctx.createLinearGradient(0, plateY, this.width, plateY);
+      plateGrad.addColorStop(0, 'rgba(6, 8, 18, 0.72)');
+      plateGrad.addColorStop(0.5, 'rgba(10, 12, 24, 0.92)');
+      plateGrad.addColorStop(1, 'rgba(6, 8, 18, 0.72)');
+      ctx.fillStyle = plateGrad;
+      ctx.fillRect(0, plateY, this.width, plateH);
+
+      // Luminous top & bottom neon trim lines
+      const trimGrad = ctx.createLinearGradient(0, 0, this.width, 0);
+      trimGrad.addColorStop(0, 'rgba(255, 92, 200, 0.1)');
+      trimGrad.addColorStop(0.5, '#ffd847');
+      trimGrad.addColorStop(1, 'rgba(34, 226, 255, 0.1)');
+      ctx.fillStyle = trimGrad;
+      ctx.fillRect(0, plateY, this.width, 2.5);
+      ctx.fillRect(0, plateY + plateH - 2.5, this.width, 2.5);
+
+      // Bold Title ("ENDLESS")
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `900 ${Math.round(Math.min(42, this.width * 0.105))}px "Titillium Web", -apple-system, sans-serif`;
+      const titleGrad = ctx.createLinearGradient(cx - 90, plateY + 22, cx + 90, plateY + 62);
+      titleGrad.addColorStop(0, '#ffffff');
+      titleGrad.addColorStop(0.55, '#ffe36e');
+      titleGrad.addColorStop(1, '#ff77d1');
+      ctx.fillStyle = titleGrad;
+      ctx.fillText(il.title, cx, plateY + 44);
+
+      // Subtitle ("3 STARS CLEAR • SPEED UP 1.15×")
+      ctx.font = '800 13px "Titillium Web", -apple-system, sans-serif';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+      ctx.fillText(il.subtitle, cx, plateY + 78);
+
+      // Countdown progress track + remaining seconds
+      const barW = Math.min(220, this.width * 0.58);
+      const barX = cx - barW * 0.5;
+      const barY = plateY + 104;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+      this._roundRect(ctx, barX, barY, barW, 6, 3);
+      ctx.fill();
+
+      ctx.fillStyle = '#22e2ff';
+      this._roundRect(ctx, barX, barY, barW * (1 - frac), 6, 3);
+      ctx.fill();
+
+      ctx.font = '800 11px "Titillium Web", -apple-system, sans-serif';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.fillText(`STARTING IN ${remSec}s`, cx, barY + 18);
+
+      ctx.restore();
+      return;
+    }
+
+    // 2. Non-blocking Crown Speed-Up Callout during live play
+    if (state.speedBanner) {
+      const sb = state.speedBanner;
+      const t = sb.age / sb.duration;
+      const alpha = t < 0.15 ? t / 0.15 : t > 0.75 ? Math.max(0, 1 - (t - 0.75) / 0.25) : 1;
+      const y = this.height * 0.30 - t * 14;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const label = `${sb.title}  ${sb.speedText}`;
+      ctx.font = '900 16px "Titillium Web", -apple-system, sans-serif';
+      const padW = ctx.measureText(label).width + 30;
+
+      ctx.fillStyle = 'rgba(10, 12, 26, 0.82)';
+      this._roundRect(ctx, cx - padW * 0.5, y - 18, padW, 36, 18);
+      ctx.fill();
+      ctx.strokeStyle = '#ffd847';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffe36e';
+      ctx.fillText(label, cx, y + 1);
+      ctx.restore();
+    }
+  }
+
+  _roundRect(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
   }
 }
 
