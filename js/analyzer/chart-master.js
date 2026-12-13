@@ -7,7 +7,7 @@
  * Stage 4: Hierarchical Vocal / Rap / Melody / Drum Salience Router + YIN Pitch
  * Stage 5: Zero-Gap Beat-Coordinate Geometry & Acoustic Long-Tile Sustains
  * Stage 6: Minimax Viterbi 4-Lane Two-Thumb Ergonomic Choreography + Motif Mirroring
- * Stage 7: Automated Global Phase-Anchor QA & Self-Repair Loop
+ * Stage 7: Automated Global Phase-Anchor QA & Same-Lane Anti-Stack Self-Repair
  */
 
 import {
@@ -109,7 +109,7 @@ export function masterSongChart({
   report(6, 92, 'Choreography and motif mirroring complete.');
 
   // ==================== STAGE 7: AUTOMATED PHASE-ANCHOR QA & SELF-REPAIR ====================
-  report(7, 94, 'Running global phase-anchor audit & collision self-repair...');
+  report(7, 94, 'Running global phase-anchor audit & same-lane anti-stack repair...');
   const qa = runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, pitch.globalRapScore);
   tiles = qa.tiles;
   report(7, 100, 'Chart mastered and verified.');
@@ -117,7 +117,7 @@ export function masterSongChart({
   const starCheckpoints = computeStarCheckpoints(sections, rhythm.duration);
 
   return {
-    version: 3,
+    version: 4,
     duration: rhythm.duration,
     bpm: Number(rhythm.bpm.toFixed(2)),
     rawBpm: Number(rhythm.rawBpm.toFixed(2)),
@@ -158,7 +158,6 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
   }
   const smoothBeat = normalizeEnvelope(smoothArray(beatEnv, 1));
 
-  // 2A. Global Tempo Estimation via Perceptually-Weighted Autocorrelation (55 - 205 BPM)
   const minBpm = 55;
   const maxBpm = 205;
   const minLag = Math.max(8, Math.floor((60 * fps) / maxBpm));
@@ -217,14 +216,12 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
 
   report(2, 29, `Fine-locking constant BPM & phase around ${coarseBpm.toFixed(1)} BPM...`);
 
-  // 2B. Two-pass fine constant-BPM & phase sweep (prevents any long-song drift or mid-song wobble)
   const evalGridScore = (ibi, phaseSec) => {
     let score = 0;
     let cnt = 0;
     for (let t = phaseSec; t < duration; t += ibi) {
       const f = Math.round(t * fps);
       if (f >= 0 && f < numFrames) {
-        // Sample main beat + half-beat subdivision for crisp grid lock
         score += smoothBeat[f];
         const fHalf = Math.round((t + ibi * 0.5) * fps);
         if (fHalf >= 0 && fHalf < numFrames) {
@@ -236,7 +233,6 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
     return cnt > 0 ? score / cnt : 0;
   };
 
-  // Pass 1: ±2.0% IBI search across 33 steps × 16 phase steps
   let bestIbi = coarseIbi;
   let bestPhase = 0;
   let bestGridScore = -1;
@@ -254,7 +250,6 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
     }
   }
 
-  // Pass 2: Ultra-fine ±0.16% IBI search × fine ~3ms phase window around Pass 1 winner
   const centerIbi = bestIbi;
   const centerPhase = bestPhase;
   for (let s = -8; s <= 8; s++) {
@@ -274,7 +269,6 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
 
   const trackedBpm = clamp(60 / bestIbi, 45, 240);
 
-  // Build strictly uniform constant-tempo beat timeline
   const beats = [];
   const beatFrames = [];
   for (let t = bestPhase; t <= duration + bestIbi * 0.25; t += bestIbi) {
@@ -282,7 +276,6 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
     beatFrames.push(clamp(Math.round(t * fps), 0, numFrames - 1));
   }
 
-  // Detect 4/4 Downbeat Phase (0..3) using bass + kick + harmonic chroma change
   const phaseScores = [0, 0, 0, 0];
   for (let i = 0; i < beatFrames.length; i++) {
     const f = beatFrames[i];
@@ -881,9 +874,11 @@ function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, pres
 const SINGLE_STATES = [[0], [1], [2], [3]];
 const DOUBLE_STATES = [[0, 2], [1, 3]];
 
-function choreographWithViterbi(geoEvents, sections) {
+function choreographWithViterbi(geoEvents, sections, rhythm, baseBeats) {
   const n = geoEvents.length;
   if (n === 0) return [];
+
+  const unitSec = (60 / Math.max(40, rhythm.bpm || 120)) * Math.max(0.125, baseBeats || 0.5);
 
   const bySection = new Map();
   for (const ev of geoEvents) {
@@ -910,10 +905,10 @@ function choreographWithViterbi(geoEvents, sections) {
     let secStates;
     if (canReuseMotif) {
       const mirror = (prevMotif.seenCount % 2) === 1;
-      secStates = solveSectionViterbi(secEvents, prevTailState, prevTailEvent, prevMotif, sec.startBeat, mirror);
+      secStates = solveSectionViterbi(secEvents, prevTailState, prevTailEvent, prevMotif, sec.startBeat, mirror, unitSec);
       prevMotif.seenCount++;
     } else {
-      secStates = solveSectionViterbi(secEvents, prevTailState, prevTailEvent, null, sec.startBeat, false);
+      secStates = solveSectionViterbi(secEvents, prevTailState, prevTailEvent, null, sec.startBeat, false, unitSec);
       if (secEvents.length >= 6) {
         motifMemory.set(sec.motifGroup, {
           events: secEvents.map((e, idx) => ({
@@ -965,7 +960,7 @@ function choreographWithViterbi(geoEvents, sections) {
   return tiles;
 }
 
-function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, sectionStartBeat, mirrorMotif) {
+function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, sectionStartBeat, mirrorMotif, unitSec) {
   const m = secEvents.length;
   const stateLists = secEvents.map((e) => (e.type === 'double' ? DOUBLE_STATES : SINGLE_STATES));
 
@@ -996,7 +991,7 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
     const st = stateLists[0][s];
     let cost = 0;
     if (prevTailState && prevTailEvent) {
-      cost += transitionCost(prevTailEvent, prevTailState, secEvents[0], st, null);
+      cost += transitionCost(prevTailEvent, prevTailState, secEvents[0], st, null, unitSec);
     } else if (st.length === 1) {
       cost += (st[0] === 1 || st[0] === 2) ? 0 : 0.35;
     }
@@ -1024,7 +1019,7 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
         const p2Idx = back[i - 1][ps];
         const p2St = i >= 2 && p2Idx >= 0 ? stateLists[i - 2][p2Idx] : null;
 
-        const stepCost = transitionCost(prevEv, pSt, curEv, st, p2St);
+        const stepCost = transitionCost(prevEv, pSt, curEv, st, p2St, unitSec);
         const total = dp[i - 1][ps] + stepCost;
         if (total < bestCost) {
           bestCost = total;
@@ -1056,23 +1051,25 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
   return chosen;
 }
 
-function transitionCost(prevEv, prevLanes, curEv, curLanes, prev2Lanes) {
+function transitionCost(prevEv, prevLanes, curEv, curLanes, prev2Lanes, unitSec) {
   const dt = Math.max(0.04, curEv.time - prevEv.time);
-  const overlap = prevEv.endBeat > curEv.startBeat + 0.02;
+  const gapSec = curEv.time - prevEv.endTime;
+  const minSameLaneGapSec = Math.max(0.12, (unitSec || 0.25) * 0.45);
 
+  // HARD CONSTRAINT: NEVER stack or fuse two tiles in the same lane (covers Single->Single,
+  // Single->Double, Double->Single, Double->Double, and Long->Single!)
   for (const pl of prevLanes) {
     if (curLanes.includes(pl)) {
-      if (overlap) return 1e6;
+      if (gapSec < minSameLaneGapSec) return 1e6;
     }
   }
 
   if (prevLanes.length === 1 && curLanes.length === 1 && prevLanes[0] === curLanes[0]) {
-    if (curEv.attachedPrev || dt < 0.48) return 1e5;
-    return 18.0;
+    return 24.0; // Even after an open rest, strongly prefer switching lanes
   }
 
   if (prevLanes.length === 2 && curLanes.length === 2) {
-    return lanesEqual(prevLanes, curLanes) ? 45.0 : -1.2;
+    return lanesEqual(prevLanes, curLanes) ? 65.0 : -1.2;
   }
 
   if (prevLanes.length !== curLanes.length) {
@@ -1080,7 +1077,7 @@ function transitionCost(prevEv, prevLanes, curEv, curLanes, prev2Lanes) {
     for (const l of curLanes) {
       if (prevLanes.includes(l)) shared++;
     }
-    if (shared > 0) return dt < 0.28 ? 16.0 : 5.5;
+    if (shared > 0) return 32.0;
     return -0.6;
   }
 
@@ -1131,10 +1128,13 @@ function transitionCost(prevEv, prevLanes, curEv, curLanes, prev2Lanes) {
 }
 
 /* ==========================================================================
-   STAGE 7: AUTOMATED PHASE-ANCHOR QA & SELF-REPAIR
+   STAGE 7: AUTOMATED PHASE-ANCHOR QA & SAME-LANE ANTI-STACK SELF-REPAIR
    ========================================================================== */
 function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapScore) {
   const { totalFlux, vocalFlux, fps, numFrames } = features;
+  const unitSec = (60 / Math.max(40, rhythm.bpm || 120)) * Math.max(0.125, baseBeats || 0.5);
+  const minSameLaneGapSec = Math.max(0.12, unitSec * 0.45);
+
   let repairedCollisions = 0;
   let repairedSameLane = 0;
   let repairedDoubles = 0;
@@ -1142,6 +1142,7 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
 
   tiles.sort((a, b) => (a.time - b.time) || (a.lane - b.lane));
 
+  // 7A. Global Grid-Phase Anchor Audit
   const stepMs = 2;
   let bestShiftMs = 0;
   let bestEnergy = -1;
@@ -1174,15 +1175,13 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
     }
   }
 
-  const groups = new Map();
-  for (const tile of tiles) {
-    if (tile.groupId !== null) {
-      if (!groups.has(tile.groupId)) groups.set(tile.groupId, []);
-      groups.get(tile.groupId).push(tile);
-    }
-  }
-  for (const pair of groups.values()) {
-    if (pair.length === 2) {
+  // 7B. Group tiles into onset rows (Double pairs stay coupled)
+  const rows = [];
+  let idx = 0;
+  while (idx < tiles.length) {
+    const cur = tiles[idx];
+    if (cur.groupId !== null && idx + 1 < tiles.length && tiles[idx + 1].groupId === cur.groupId) {
+      const pair = [cur, tiles[idx + 1]];
       pair.sort((a, b) => a.lane - b.lane);
       const valid =
         (pair[0].lane === 0 && pair[1].lane === 2) ||
@@ -1192,66 +1191,102 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
         pair[1].lane = 2;
         repairedDoubles++;
       }
+      rows.push(pair);
+      idx += 2;
+    } else {
+      rows.push([cur]);
+      idx += 1;
     }
   }
 
-  const lastTileInLane = [null, null, null, null];
-  let prevSingle = null;
-  const recentLanes = [];
+  // 7C. Strict Same-Lane Anti-Stack, Overlap & Anti-Monotony Repair
+  const lastInLane = [null, null, null, null];
+  let prevRowLanes = [];
+  const recentSingles = [];
 
-  for (let i = 0; i < tiles.length; i++) {
-    const t = tiles[i];
-    const prevInSame = lastTileInLane[t.lane];
+  const clearance = (lane, startTime) => {
+    const prev = lastInLane[lane];
+    return prev ? (startTime - prev.endTime) : Infinity;
+  };
 
-    if (prevInSame && prevInSame.endTime > t.time + 0.015) {
-      if (t.groupId === null) {
-        const freeLane = findFreeLane(t.time, lastTileInLane, prevSingle ? prevSingle.lane : -1);
-        if (freeLane !== -1) {
-          t.lane = freeLane;
-          repairedCollisions++;
-        } else {
-          prevInSame.endTime = Number(Math.max(prevInSame.time + 0.06, t.time - 0.01).toFixed(4));
-          prevInSame.duration = Number((prevInSame.endTime - prevInSame.time).toFixed(4));
-          repairedCollisions++;
-        }
-      } else {
-        prevInSame.endTime = Number(Math.max(prevInSame.time + 0.06, t.time - 0.01).toFixed(4));
-        prevInSame.duration = Number((prevInSame.endTime - prevInSame.time).toFixed(4));
-        repairedCollisions++;
-      }
-    }
+  for (const row of rows) {
+    if (row.length === 2) {
+      const [t0, t1] = row;
+      const curPair = (t0.lane === 0 || t1.lane === 0) ? [0, 2] : [1, 3];
+      const altPair = curPair[0] === 0 ? [1, 3] : [0, 2];
 
-    if (t.groupId === null && prevSingle && prevSingle.lane === t.lane && (t.time - prevSingle.time) < 0.45) {
-      const alt = findFreeLane(t.time, lastTileInLane, prevSingle.lane);
-      if (alt !== -1) {
-        t.lane = alt;
+      const curMin = Math.min(clearance(curPair[0], t0.time), clearance(curPair[1], t1.time));
+      const altMin = Math.min(clearance(altPair[0], t0.time), clearance(altPair[1], t1.time));
+
+      if (curMin < minSameLaneGapSec && altMin > curMin) {
+        t0.lane = altPair[0];
+        t1.lane = altPair[1];
         repairedSameLane++;
       }
-    }
 
-    if (t.groupId === null) {
-      recentLanes.push(t.lane);
-      if (recentLanes.length > 6) recentLanes.shift();
-      if (
-        recentLanes.length === 6 &&
-        recentLanes[0] === recentLanes[2] &&
-        recentLanes[2] === recentLanes[4] &&
-        recentLanes[1] === recentLanes[3] &&
-        recentLanes[3] === recentLanes[5]
-      ) {
-        const alt = findFreeLane(t.time, lastTileInLane, prevSingle ? prevSingle.lane : t.lane, [recentLanes[0], recentLanes[1]]);
+      // Final guaranteed whitespace check in both lanes of the Double pair
+      for (const tk of row) {
+        const prev = lastInLane[tk.lane];
+        if (prev && tk.time - prev.endTime < minSameLaneGapSec) {
+          const maxEnd = Math.max(prev.time + 0.06, tk.time - minSameLaneGapSec);
+          if (prev.endTime > maxEnd) {
+            prev.endTime = Number(maxEnd.toFixed(4));
+            prev.duration = Number(Math.max(0.06, prev.endTime - prev.time).toFixed(4));
+            prev.endBeat = Number(rhythm.timeToBeat(prev.endTime).toFixed(4));
+            repairedCollisions++;
+          }
+        }
+        lastInLane[tk.lane] = tk;
+      }
+
+      prevRowLanes = [t0.lane, t1.lane];
+      recentSingles.length = 0;
+    } else {
+      const t = row[0];
+      const curClr = clearance(t.lane, t.time);
+      const immediateSame = prevRowLanes.includes(t.lane) && curClr < minSameLaneGapSec * 1.5;
+
+      if (curClr < minSameLaneGapSec || immediateSame) {
+        const alt = pickClearestLane(t.time, lastInLane, prevRowLanes, minSameLaneGapSec, [t.lane]);
         if (alt !== -1) {
           t.lane = alt;
-          recentLanes[5] = alt;
+          repairedSameLane++;
+        }
+      }
+
+      // Anti-Monotony Loop Breaker (break > 6-note strict ABABAB lock on singles)
+      recentSingles.push(t.lane);
+      if (recentSingles.length > 6) recentSingles.shift();
+      if (
+        recentSingles.length === 6 &&
+        recentSingles[0] === recentSingles[2] &&
+        recentSingles[2] === recentSingles[4] &&
+        recentSingles[1] === recentSingles[3] &&
+        recentSingles[3] === recentSingles[5]
+      ) {
+        const alt = pickClearestLane(t.time, lastInLane, prevRowLanes, minSameLaneGapSec, [recentSingles[0], recentSingles[1]]);
+        if (alt !== -1 && clearance(alt, t.time) >= minSameLaneGapSec) {
+          t.lane = alt;
+          recentSingles[5] = alt;
           repairedMonotony++;
         }
       }
-      prevSingle = t;
-    } else {
-      recentLanes.length = 0;
-    }
 
-    lastTileInLane[t.lane] = t;
+      // Final guaranteed whitespace check in chosen lane
+      const prev = lastInLane[t.lane];
+      if (prev && t.time - prev.endTime < minSameLaneGapSec) {
+        const maxEnd = Math.max(prev.time + 0.06, t.time - minSameLaneGapSec);
+        if (prev.endTime > maxEnd) {
+          prev.endTime = Number(maxEnd.toFixed(4));
+          prev.duration = Number(Math.max(0.06, prev.endTime - prev.time).toFixed(4));
+          prev.endBeat = Number(rhythm.timeToBeat(prev.endTime).toFixed(4));
+          repairedCollisions++;
+        }
+      }
+
+      lastInLane[t.lane] = t;
+      prevRowLanes = [t.lane];
+    }
   }
 
   let longNotes = 0;
@@ -1289,19 +1324,35 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
   };
 }
 
-function findFreeLane(timeSec, lastTileInLane, avoidLane, avoidSet = []) {
-  const preferred = avoidLane < 2 ? [2, 3, 1, 0] : [1, 0, 2, 3];
-  for (const lane of preferred) {
-    if (lane === avoidLane || avoidSet.includes(lane)) continue;
-    const prev = lastTileInLane[lane];
-    if (!prev || prev.endTime <= timeSec + 0.005) return lane;
+function pickClearestLane(startTime, lastInLane, prevRowLanes, minGapSec, avoidLanes = []) {
+  const prevRef = prevRowLanes.length > 0 ? prevRowLanes[0] : 1;
+  // Prefer opposite hand from previous tile first for natural two-thumb alternation
+  const order = prevRef < 2 ? [2, 3, 1, 0] : [1, 0, 2, 3];
+
+  let bestLane = -1;
+  let bestScore = -Infinity;
+
+  for (const lane of order) {
+    if (avoidLanes.includes(lane)) continue;
+    const prev = lastInLane[lane];
+    const clr = prev ? (startTime - prev.endTime) : 10;
+    const isClear = clr >= minGapSec;
+    const notImmediate = !prevRowLanes.includes(lane);
+    const oppHand = (lane < 2) !== (prevRef < 2);
+
+    const score =
+      (isClear ? 100 : 0) +
+      (notImmediate ? 20 : 0) +
+      (oppHand ? 4 : 0) +
+      Math.min(2.0, clr);
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestLane = lane;
+    }
   }
-  for (const lane of preferred) {
-    if (lane === avoidLane) continue;
-    const prev = lastTileInLane[lane];
-    if (!prev || prev.endTime <= timeSec + 0.005) return lane;
-  }
-  return -1;
+
+  return bestLane;
 }
 
 function computeStarCheckpoints(sections, duration) {
