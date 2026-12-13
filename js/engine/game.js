@@ -1,33 +1,33 @@
 /**
  * Magic Tiles Studio — Core Gameplay Controller
  *
- * Authentic Magic Tiles 3 Progression:
- *  - Lap 0 (0% -> 50% bar): Full base song at 1.00× speed -> 1★, 2★, 3★ (Flag)
- *  - Endless Interlude:     Configurable breather gap (default 8s) with ENDLESS banner
- *  - Lap 1 (50% -> 100%):   Song loops at 1.15×; crossing Crown 1 boosts live to 1.28×,
- *                           crossing Crown 2 boosts live to 1.42×, finishing grants Crown 3
- *  - Lap 2+ (True Endless): Loops endlessly (+0.12× per lap up to 2.15×) until miss
+ * Authentic Magic Tiles 3 Mechanics:
+ *  - Strictly constant scroll speed within each speed tier (zero beat-warping slowdowns)
+ *  - Tap ANY visible black tile anywhere on screen (top, middle, or bottom) — never fail
+ *    for tapping a black tile above the judgment line!
+ *  - Accuracy grading: PERFECT right across the judgment line, GREAT nearby, COOL far above/below
+ *  - Miss only triggers when an unhit black tile actually exits the bottom edge of the screen
+ *  - Full Star -> Endless Gap -> Crown live speed-up progression
  */
 
-const ENDLESS_GAP_SEC = 8.0;     // Breather gap after 3rd Star (change to 10 or 15 if preferred)
+const ENDLESS_GAP_SEC = 8.0;     // Breather gap after 3rd Star
 const LOOP_GAP_SEC = 3.5;        // Short breather between Endless laps after Crown 3
 
 const SPEED_TIERS = {
   base: 1.0,
-  endlessStart: 1.15,            // Speed entering Star 3 -> Crown 1
-  crown1: 1.28,                  // Speed after passing Crown 1
-  crown2: 1.42,                  // Speed after passing Crown 2
-  crown3: 1.55,                  // Speed entering Lap 2 after passing Crown 3
+  endlessStart: 1.15,            // Star 3 -> Crown 1
+  crown1: 1.28,                  // Crown 1 -> Crown 2
+  crown2: 1.42,                  // Crown 2 -> Crown 3
+  crown3: 1.55,                  // Lap 2 after Crown 3
   endlessStep: 0.12,             // Additional speed per loop beyond Lap 2
   maxSpeed: 2.15
 };
 
 const HIT_WINDOWS = {
-  perfect: 0.055,                // ±55 ms real wall-clock time
-  great: 0.105,                  // ±105 ms
-  cool: 0.165,                   // ±165 ms
-  earlyTap: 0.235,
-  missLate: 0.215
+  perfect: 0.070,                // ±70 ms wall-clock around judgment line
+  great: 0.145,                  // ±145 ms wall-clock
+  lineCatchEarly: 0.235,         // For keyboard / thumbs parked on the white line
+  lineCatchLate: 0.235
 };
 
 const KEY_TO_LANE = {
@@ -58,6 +58,9 @@ export class MagicTilesGame {
     this.rafId = null;
     this.lastFrameMs = 0;
 
+    // Constant-speed smoothed display clock locked tightly to hardware AudioContext
+    this.displaySongTime = 0;
+
     // Progression & Loop state
     this.phase = 'playing';      // 'playing' | 'interlude'
     this.lap = 0;                // 0 = Base Song (3 Stars), 1 = Crown Lap, 2+ = True Endless
@@ -73,7 +76,6 @@ export class MagicTilesGame {
     this.stars = 0;
     this.crowns = 0;
     this.progress = 0;
-    this.currentBeat = 0;
     this.sectionPhase = 0;
 
     // Multi-touch & re-touch state
@@ -108,7 +110,7 @@ export class MagicTilesGame {
       if (!held || !held.tile) return;
       const local = this.renderer.localCoords(e.clientX, e.clientY);
       const tileCenterX = (held.lane + 0.5) * this.renderer.laneWidth;
-      if (Math.abs(local.x - tileCenterX) > this.renderer.laneWidth * 0.85) {
+      if (Math.abs(local.x - tileCenterX) > this.renderer.laneWidth * 0.92) {
         this._handleLaneUp(e.pointerId, false);
       }
     };
@@ -180,7 +182,7 @@ export class MagicTilesGame {
     this.recentLaneHits.fill(0);
 
     const leadIn = this._computeLeadInSec();
-    this.currentBeat = this.timeToBeat(-leadIn);
+    this.displaySongTime = -leadIn;
     this.renderer.resize();
     this.renderer.resetVisuals();
     this.renderer.render(this._snapshotState(), 0.016);
@@ -193,6 +195,7 @@ export class MagicTilesGame {
       lane: mirror ? (3 - t.lane) : t.lane,
       state: 'pending',
       holdProgress: 0,
+      holdStartSongTime: t.time,
       tapRelX: 0.5,
       tapRelY: 0.55,
       hitAtMs: 0
@@ -221,6 +224,7 @@ export class MagicTilesGame {
       playbackRate: this.playbackRate
     });
 
+    this.displaySongTime = this.conductor.getSongTime();
     this.running = true;
     this.lastFrameMs = performance.now();
     this._loop(this.lastFrameMs);
@@ -244,6 +248,7 @@ export class MagicTilesGame {
     if (!this.running || !this.paused || this.ended) return;
     if (this.phase === 'playing') {
       await this.conductor.resume();
+      this.displaySongTime = this.conductor.getSongTime();
     }
     this.paused = false;
     this.lastFrameMs = performance.now();
@@ -269,30 +274,8 @@ export class MagicTilesGame {
     return Math.max(0.6, Math.min(2.0, 1.65 - Math.min(1.05, firstTileTime)));
   }
 
-  /* ==================== BEAT & SECTION INTERPOLATION ==================== */
-  timeToBeat(t) {
-    const beats = this.chart ? this.chart.beats : null;
-    const bpm = this.chart ? this.chart.bpm : 120;
-    const ibi = 60 / Math.max(40, bpm);
-
-    if (!beats || beats.length < 2) return t / ibi;
-    if (t <= beats[0]) return (t - beats[0]) / ibi;
-    const last = beats.length - 1;
-    if (t >= beats[last]) return last + (t - beats[last]) / ibi;
-
-    let lo = 0;
-    let hi = last;
-    while (lo + 1 < hi) {
-      const mid = (lo + hi) >> 1;
-      if (beats[mid] <= t) lo = mid;
-      else hi = mid;
-    }
-    const span = Math.max(1e-6, beats[hi] - beats[lo]);
-    return lo + (t - beats[lo]) / span;
-  }
-
   _getSectionPhaseAt(songTime) {
-    if (this.lap >= 1) return 1; // Keep vibrant pink/magenta theme alive in Endless/Crown mode
+    if (this.lap >= 1) return 1;
     const sections = this.chart ? this.chart.sections : null;
     if (!sections || sections.length === 0) return 0;
     for (let i = 0; i < sections.length; i++) {
@@ -332,43 +315,50 @@ export class MagicTilesGame {
   }
 
   _updateGameplay(dtSec) {
-    const songTime = this.conductor.getSongTime();
+    const hwSongTime = this.conductor.getSongTime();
+
+    // Smooth sub-frame clock for 90/120Hz mobile displays while staying strictly phase-locked to DSP audio
+    const predicted = this.displaySongTime + dtSec * this.playbackRate;
+    const drift = hwSongTime - predicted;
+    if (Math.abs(drift) > 0.045) {
+      this.displaySongTime = hwSongTime;
+    } else {
+      this.displaySongTime = predicted + drift * 0.25;
+    }
+
+    const songTime = this.displaySongTime;
     const duration = Math.max(1, this.chart.duration || this.conductor.getDuration() || 1);
 
-    this.currentBeat = this.timeToBeat(songTime);
     this.sectionPhase = this._getSectionPhaseAt(songTime);
-
     this._updateMilestones(songTime, duration);
     this._updateActiveHolds(songTime);
 
-    // Check missed tiles (using wall-clock normalized missLate so high speeds stay fair)
-    const baseBeats = this.chart.baseBeats || 0.5;
-    const missLateSongSec = HIT_WINDOWS.missLate * this.playbackRate;
+    // Check missed tiles ONLY when an unhit tile actually leaves the bottom edge of the screen
+    const screenH = this.renderer.height;
+    const unitH = this.renderer.unitTileHeight;
 
     for (let i = 0; i < this.tiles.length; i++) {
       const tile = this.tiles[i];
       if (tile.state !== 'pending') continue;
 
-      if (this.mode === 'classic') {
-        const yTop = this.renderer.beatToY(tile.endBeat, this.currentBeat, baseBeats);
-        if (yTop > this.renderer.height + 6) {
-          this._triggerFail({ tile, lane: tile.lane, y: this.renderer.height - 60, isWrongTap: false });
-          return;
-        }
-      } else {
-        if (songTime - tile.time > missLateSongSec) {
-          this._triggerFail({ tile, lane: tile.lane, y: this.renderer.hitLineY + 70, isWrongTap: false });
-          return;
-        }
-      }
+      const yBottom = this.renderer.timeToY(tile.time, songTime, this.chart);
+      if (yBottom < screenH - 8) break;
 
-      if (tile.time > songTime + 0.6 * this.playbackRate) break;
+      const yTop = this.renderer.timeToY(tile.endTime, songTime, this.chart);
+      const missEdgeY = tile.type === 'long'
+        ? Math.max(yTop, yBottom - unitH * 1.15)
+        : yTop;
+
+      if (missEdgeY > screenH + 4) {
+        this._triggerFail({ tile, lane: tile.lane, y: screenH - 60, isWrongTap: false });
+        return;
+      }
     }
 
     // End of current lap -> transition smoothly to Endless / next Crown speed lap
     const lastTileEnd = this.tiles.length > 0 ? this.tiles[this.tiles.length - 1].endTime : duration;
     const lapEndTime = Math.max(duration - 0.05, lastTileEnd + 0.35);
-    if (songTime >= Math.min(duration - 0.04, lapEndTime)) {
+    if (hwSongTime >= Math.min(duration - 0.04, lapEndTime)) {
       this._enterInterlude();
     }
   }
@@ -377,7 +367,6 @@ export class MagicTilesGame {
     const lapFrac = Math.max(0, Math.min(1, songTime / duration));
 
     if (this.lap === 0) {
-      // Lap 0: 0% -> 50% of top progress bar (3 Stars + Flag) at 1.00× speed
       this.progress = lapFrac * 0.50;
       if (lapFrac >= 0.33 && this.stars < 1) this.stars = 1;
       if (lapFrac >= 0.66 && this.stars < 2) this.stars = 2;
@@ -386,7 +375,6 @@ export class MagicTilesGame {
     }
 
     if (this.lap === 1) {
-      // Lap 1 (Endless Crown Stage): 50% -> 100% of bar; each Crown boosts live speed!
       this.progress = 0.50 + lapFrac * 0.50;
 
       if (lapFrac >= 0.33 && this.crowns < 1) {
@@ -403,7 +391,6 @@ export class MagicTilesGame {
       return;
     }
 
-    // Lap 2+: Full bar stays lit at 3 Stars + 3 Crowns in True Endless
     this.progress = 1.0;
     this.stars = 3;
     this.crowns = 3;
@@ -432,7 +419,6 @@ export class MagicTilesGame {
     this.activePointers.clear();
     this.activeKeys.clear();
 
-    // Auto-complete any remaining long tile right at song tail
     for (const t of this.tiles) {
       if (t.state === 'holding') {
         t.state = 'hit';
@@ -487,9 +473,8 @@ export class MagicTilesGame {
     if (!this.interlude) return;
     this.interlude.elapsed += dtSec;
 
-    // Gently glide cleared tail tiles off the bottom during the first second of the gap
-    const bpm = this.chart ? this.chart.bpm : 120;
-    this.currentBeat += dtSec * (bpm / 60) * this.playbackRate;
+    // Glide cleared tail tiles off the bottom smoothly at constant speed
+    this.displaySongTime += dtSec * this.playbackRate;
 
     if (this.interlude.elapsed >= this.interlude.duration && !this.interlude.starting) {
       this.interlude.starting = true;
@@ -510,14 +495,13 @@ export class MagicTilesGame {
     this.activeKeys.clear();
     this.recentLaneHits.fill(0);
 
-    // Jump straight toward the first tile on Endless loops (keeping ~1.3s smooth lead-in)
     const firstTileTime = this.tiles.length > 0 ? this.tiles[0].time : 0;
     const desiredLeadSongSec = 1.35 * this.playbackRate;
     const startAtSec = firstTileTime > desiredLeadSongSec
       ? Math.max(0, firstTileTime - desiredLeadSongSec)
       : -(desiredLeadSongSec - firstTileTime);
 
-    this.currentBeat = this.timeToBeat(startAtSec);
+    this.displaySongTime = startAtSec;
     this.phase = 'playing';
 
     this.conductor.onEnded = () => {
@@ -530,22 +514,26 @@ export class MagicTilesGame {
       playbackRate: this.playbackRate,
       startAtSec
     });
+    this.displaySongTime = this.conductor.getSongTime();
   }
 
   /* ==================== ACTIVE LONG-TILE HOLDS ==================== */
   _updateActiveHolds(songTime) {
+    const unitSec = (60 / Math.max(40, this.chart.bpm || 120)) * (this.chart.baseBeats || 0.5);
+    const tickStepSec = Math.max(0.08, unitSec * 0.55);
+
     const processMap = (map) => {
       for (const [id, entry] of map.entries()) {
         const tile = entry.tile;
         if (!tile || tile.state !== 'holding') continue;
 
-        const span = Math.max(0.05, tile.endBeat - tile.startBeat);
-        const frac = Math.max(0, Math.min(1, (this.currentBeat - tile.startBeat) / span));
+        const holdDur = Math.max(0.08, tile.endTime - tile.time);
+        const startRef = tile.holdStartSongTime ?? tile.time;
+        const frac = Math.max(0.08, Math.min(1, (songTime - startRef) / holdDur));
         tile.holdProgress = Math.max(tile.holdProgress, frac);
 
-        const tickStep = (this.chart.baseBeats || 0.5) * 0.55;
-        if (this.currentBeat - entry.lastTickBeat >= tickStep) {
-          entry.lastTickBeat = this.currentBeat;
+        if (songTime - entry.lastTickSongTime >= tickStepSec) {
+          entry.lastTickSongTime = songTime;
           this.score += 1;
           this.renderer.spawnHitFeedback({
             lane: tile.lane,
@@ -575,27 +563,25 @@ export class MagicTilesGame {
 
   /* ==================== MULTI-TOUCH & KEYBOARD INPUT ==================== */
   _handleLaneDown(inputId, lane, localX, localY, isKeyboard) {
-    const songTime = this.conductor.getSongTime();
+    const songTime = this.displaySongTime;
     const nowMs = performance.now();
-    const baseBeats = this.chart.baseBeats || 0.5;
     const map = isKeyboard ? this.activeKeys : this.activePointers;
 
     let target = null;
     if (this.mode === 'classic') {
-      target = this._findClassicTarget(lane, songTime, baseBeats);
+      target = this._findClassicTarget(lane, songTime, localY);
     } else {
-      target = this._findRhythmTarget(lane, songTime, localY, baseBeats);
+      target = this._findRhythmTarget(lane, songTime, localY);
     }
 
     if (target) {
-      // Convert timing error to wall-clock seconds so accuracy windows stay fair at 1.4x+ speed
       const wallErrSec = Math.abs(songTime - target.time) / this.playbackRate;
       let grade = 'COOL';
       let basePts = 1;
 
       if (this.mode === 'classic') {
-        if (wallErrSec <= 0.085) { grade = 'PERFECT'; basePts = 3; }
-        else if (wallErrSec <= 0.16) { grade = 'GREAT'; basePts = 2; }
+        if (wallErrSec <= 0.10) { grade = 'PERFECT'; basePts = 3; }
+        else if (wallErrSec <= 0.19) { grade = 'GREAT'; basePts = 2; }
         else { grade = 'COOL'; basePts = 1; }
       } else {
         if (wallErrSec <= HIT_WINDOWS.perfect) { grade = 'PERFECT'; basePts = 3; }
@@ -603,9 +589,9 @@ export class MagicTilesGame {
         else { grade = 'COOL'; basePts = 1; }
       }
 
-      const yBottom = this.renderer.beatToY(target.startBeat, this.currentBeat, baseBeats);
-      const yTop = this.renderer.beatToY(target.endBeat, this.currentBeat, baseBeats);
-      const th = Math.max(12, yBottom - yTop);
+      const yBottom = this.renderer.timeToY(target.time, songTime, this.chart);
+      const yTop = this.renderer.timeToY(target.endTime, songTime, this.chart);
+      const th = Math.max(14, yBottom - yTop);
       const laneLeft = lane * this.renderer.laneWidth;
 
       target.tapRelX = Math.max(0.2, Math.min(0.8, (localX - laneLeft) / this.renderer.laneWidth));
@@ -626,12 +612,14 @@ export class MagicTilesGame {
       if (target.type === 'long') {
         target.state = 'holding';
         target.holdProgress = 0.08;
-        map.set(inputId, { lane, tile: target, lastTickBeat: this.currentBeat });
+        // Start filling immediately from tap time so early holds above the line glide smoothly
+        target.holdStartSongTime = Math.min(songTime, target.time);
+        map.set(inputId, { lane, tile: target, lastTickSongTime: songTime });
       } else {
         target.state = 'hit';
         target.hitAtMs = nowMs;
         this.recentLaneHits[lane] = nowMs;
-        map.set(inputId, { lane, tile: null, lastTickBeat: this.currentBeat });
+        map.set(inputId, { lane, tile: null, lastTickSongTime: songTime });
       }
 
       this.renderer.spawnHitFeedback({
@@ -645,24 +633,27 @@ export class MagicTilesGame {
     }
 
     // Re-touch immunity on freshly cleared lane
-    if (nowMs - this.recentLaneHits[lane] < 190) {
+    if (nowMs - this.recentLaneHits[lane] < 200) {
       this.renderer.triggerLanePulse(lane, 0.35);
       return;
     }
 
+    // Re-touching an already-cleared frosted tile under your finger never fails
     for (let i = 0; i < this.tiles.length; i++) {
       const t = this.tiles[i];
       if (t.lane !== lane || t.state !== 'hit') continue;
-      const yBottom = this.renderer.beatToY(t.startBeat, this.currentBeat, baseBeats);
-      const yTop = this.renderer.beatToY(t.endBeat, this.currentBeat, baseBeats);
-      if (localY >= yTop - 10 && localY <= yBottom + 10) {
+      const yBottom = this.renderer.timeToY(t.time, songTime, this.chart);
+      const yTop = this.renderer.timeToY(t.endTime, songTime, this.chart);
+      if (localY >= yTop - 16 && localY <= yBottom + 16) {
         this.renderer.triggerLanePulse(lane, 0.35);
         return;
       }
     }
 
+    // Ignore accidental taps before the first tile enters the screen
     const firstTime = this.tiles.length > 0 ? this.tiles[0].time : 0;
-    if (songTime < firstTime - 0.55 * this.playbackRate) {
+    const firstYBottom = this.renderer.timeToY(firstTime, songTime, this.chart);
+    if (firstYBottom < 40) {
       this.renderer.triggerLanePulse(lane, 0.3);
       return;
     }
@@ -688,41 +679,51 @@ export class MagicTilesGame {
     }
   }
 
-  _findRhythmTarget(lane, songTime, localY, baseBeats) {
-    let best = null;
-    let bestDist = Infinity;
-    const earlySongSec = HIT_WINDOWS.earlyTap * this.playbackRate;
-    const lateSongSec = HIT_WINDOWS.missLate * this.playbackRate;
+  _findRhythmTarget(lane, songTime, localY) {
+    let directHit = null;
+    let directHitYBottom = -Infinity;
+
+    let timingHit = null;
+    let timingHitDist = Infinity;
+
+    const earlySongSec = HIT_WINDOWS.lineCatchEarly * this.playbackRate;
+    const lateSongSec = HIT_WINDOWS.lineCatchLate * this.playbackRate;
 
     for (let i = 0; i < this.tiles.length; i++) {
       const t = this.tiles[i];
       if (t.state !== 'pending') continue;
-      if (t.time > songTime + earlySongSec + 0.2 * this.playbackRate) break;
+
+      const yBottom = this.renderer.timeToY(t.time, songTime, this.chart);
+      // Tiles are sorted ascending by time -> once off top edge, no later tile is visible
+      if (yBottom < -24) break;
       if (t.lane !== lane) continue;
 
+      const yTop = this.renderer.timeToY(t.endTime, songTime, this.chart);
+      if (yTop > this.renderer.height + 32) continue;
+
+      // 1. Direct touch on ANY visible black tile anywhere on the screen (top to bottom)
+      if (localY >= yTop - 30 && localY <= yBottom + 36) {
+        if (yBottom > directHitYBottom) {
+          directHitYBottom = yBottom;
+          directHit = t;
+        }
+      }
+
+      // 2. Judgment-line timing catch (for keyboard or thumbs parked on the white line)
       const delta = t.time - songTime;
-      const withinTime = delta <= earlySongSec && delta >= -lateSongSec;
-
-      const yBottom = this.renderer.beatToY(t.startBeat, this.currentBeat, baseBeats);
-      const yTop = this.renderer.beatToY(t.endBeat, this.currentBeat, baseBeats);
-      const visualTouch =
-        localY >= yTop - 22 &&
-        localY <= yBottom + 28 &&
-        yBottom >= this.renderer.hitLineY - this.renderer.unitTileHeight * 1.15;
-
-      if (withinTime || visualTouch) {
+      if (delta <= earlySongSec && delta >= -lateSongSec) {
         const dist = Math.abs(delta);
-        if (dist < bestDist) {
-          bestDist = dist;
-          best = t;
+        if (dist < timingHitDist) {
+          timingHitDist = dist;
+          timingHit = t;
         }
       }
     }
 
-    return best;
+    return directHit || timingHit;
   }
 
-  _findClassicTarget(lane, songTime, baseBeats) {
+  _findClassicTarget(lane, songTime, localY) {
     let lowestTime = Infinity;
     for (let i = 0; i < this.tiles.length; i++) {
       const t = this.tiles[i];
@@ -733,15 +734,28 @@ export class MagicTilesGame {
     }
     if (!isFinite(lowestTime)) return null;
 
+    // Lowest active row (includes simultaneous Double pair within 65ms)
     for (let i = 0; i < this.tiles.length; i++) {
       const t = this.tiles[i];
       if (t.state !== 'pending') continue;
       if (t.time - lowestTime > 0.065 * this.playbackRate) break;
       if (t.lane === lane) {
-        const yBottom = this.renderer.beatToY(t.startBeat, this.currentBeat, baseBeats);
+        const yBottom = this.renderer.timeToY(t.time, songTime, this.chart);
         if (yBottom > 0) return t;
       }
     }
+
+    // Fallback: direct tap on a visible black tile in this lane still never unfairly kills
+    for (let i = 0; i < this.tiles.length; i++) {
+      const t = this.tiles[i];
+      if (t.state !== 'pending') continue;
+      const yBottom = this.renderer.timeToY(t.time, songTime, this.chart);
+      if (yBottom < -24) break;
+      if (t.lane !== lane) continue;
+      const yTop = this.renderer.timeToY(t.endTime, songTime, this.chart);
+      if (localY >= yTop - 24 && localY <= yBottom + 30) return t;
+    }
+
     return null;
   }
 
@@ -763,7 +777,8 @@ export class MagicTilesGame {
     }
 
     const baseBeats = this.chart.baseBeats || 0.5;
-    const rollbackBeats = isWrongTap ? 0 : baseBeats * 0.85;
+    const unitSec = (60 / Math.max(40, this.chart.bpm || 120)) * baseBeats;
+    const rollbackSec = isWrongTap ? 0 : unitSec * 0.9;
 
     this.failState = {
       tileId: tile ? tile.id : null,
@@ -771,8 +786,8 @@ export class MagicTilesGame {
       elapsed: 0,
       rollbackDur: 0.32,
       totalDur: 0.92,
-      startBeat: this.currentBeat,
-      targetBeat: this.currentBeat - rollbackBeats
+      startSongTime: this.displaySongTime,
+      targetSongTime: this.displaySongTime - rollbackSec
     };
   }
 
@@ -780,10 +795,10 @@ export class MagicTilesGame {
     const fs = this.failState;
     fs.elapsed += dtSec;
 
-    if (fs.rollbackDur > 0 && fs.startBeat !== fs.targetBeat) {
+    if (fs.rollbackDur > 0 && fs.startSongTime !== fs.targetSongTime) {
       const t = Math.min(1, fs.elapsed / fs.rollbackDur);
       const ease = 1 - Math.pow(1 - t, 3);
-      this.currentBeat = fs.startBeat + (fs.targetBeat - fs.startBeat) * ease;
+      this.displaySongTime = fs.startSongTime + (fs.targetSongTime - fs.startSongTime) * ease;
     }
 
     if (fs.elapsed >= fs.totalDur && !this.ended) {
@@ -793,7 +808,6 @@ export class MagicTilesGame {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
       }
-      // Once you've passed the 3rd Star (Flag), you cleared the song even if you eventually miss in Endless!
       const result = this._buildResult(this.stars >= 3);
       if (result.cleared && typeof this.onStageClear === 'function') {
         this.onStageClear(result);
@@ -830,7 +844,7 @@ export class MagicTilesGame {
     return {
       chart: this.chart,
       tiles: this.tiles,
-      currentBeat: this.currentBeat,
+      songTime: this.displaySongTime,
       sectionPhase: this.sectionPhase,
       mode: this.mode,
       progress: this.progress,
