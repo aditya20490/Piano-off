@@ -1,0 +1,19 @@
+{
+  "name": "Magic Tiles Studio",
+  "short_name": "Magic Tiles",
+  "description": "Offline Local-Audio Piano & Magic Tiles Rhythm Engine",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#5bb2ff",
+  "theme_color": "#5bb2ff",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
