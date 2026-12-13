@@ -1,12 +1,11 @@
 /**
  * Magic Tiles Studio — Pixel-Accurate Magic Tiles 3 Canvas Renderer
  *
- * Includes:
- *  - 2-Phase Dynamic Background crossfade (Blue/Violet Diamonds -> Pink/Magenta Notes)
- *  - Flush zero-gap jet-black Normal & Double tiles, frosted gray hit-state with thumb dot
- *  - Long Tiles with hollow white circle, centered guide line & rising cyan liquid dome
- *  - Top 3-Star + Flag + 3-Crown golden progress track + live Endless speed badge
- *  - Magic Tiles 3 "ENDLESS" interlude banner with countdown bar & Crown "SPEED UP!" popups
+ * Constant-velocity song-time projection (zero rubber-band speed wobble):
+ *  - Tiles scroll at an exact constant px/sec rate per speed tier
+ *  - Tile straddles the white judgment line cleanly right on the musical beat
+ *  - 2-Phase Dynamic Background (Blue/Violet Diamonds -> Pink/Magenta Notes)
+ *  - 3-Star + Flag + 3-Crown golden progress bar, Endless interlude & Crown speed banners
  */
 
 const PHASE0_STOPS = [
@@ -32,6 +31,7 @@ export class MagicTilesRenderer {
     this.laneWidth = this.width / 4;
     this.hitLineY = this.height * 0.75;
     this.unitTileHeight = this.height * 0.235;
+    this.hitAnchorOffset = Math.round(this.unitTileHeight * 0.30);
 
     this.particlesEnabled = true;
 
@@ -72,6 +72,7 @@ export class MagicTilesRenderer {
     this.laneWidth = this.width / 4;
     this.hitLineY = Math.round(this.height * 0.75);
     this.unitTileHeight = Math.round(this.height * 0.235);
+    this.hitAnchorOffset = Math.round(this.unitTileHeight * 0.30);
   }
 
   resetVisuals() {
@@ -126,8 +127,21 @@ export class MagicTilesRenderer {
     }
   }
 
-  beatToY(beat, currentBeat, baseBeats) {
-    return this.hitLineY - ((beat - currentBeat) / baseBeats) * this.unitTileHeight;
+  /* ==================== CONSTANT-VELOCITY PROJECTION ==================== */
+  getPxPerSongSec(chart) {
+    const bpm = Math.max(40, (chart && chart.bpm) || 120);
+    const baseBeats = Math.max(0.125, (chart && chart.baseBeats) || 0.5);
+    return ((bpm / 60) / baseBeats) * this.unitTileHeight;
+  }
+
+  /**
+   * Projects any song timestamp onto screen Y at a strictly constant velocity.
+   * At t === songTime, yBottom sits slightly below hitLineY so the black tile
+   * straddles right across the white judgment line on the exact beat.
+   */
+  timeToY(t, songTime, chart) {
+    const pxPerSongSec = this.getPxPerSongSec(chart);
+    return this.hitLineY + this.hitAnchorOffset - (t - songTime) * pxPerSongSec;
   }
 
   laneAtX(clientX) {
@@ -416,22 +430,21 @@ export class MagicTilesRenderer {
   }
 
   _drawTiles(ctx, state) {
-    const { tiles, currentBeat, chart, failState } = state;
-    const baseBeats = chart.baseBeats || 0.5;
+    const { tiles, songTime, chart, failState } = state;
     const lw = this.laneWidth;
     const h = this.height;
     const padX = 1;
 
     for (let i = 0; i < tiles.length; i++) {
       const tile = tiles[i];
-      const yBottom = this.beatToY(tile.startBeat, currentBeat, baseBeats);
-      const yTop = this.beatToY(tile.endBeat, currentBeat, baseBeats);
+      const yBottom = this.timeToY(tile.time, songTime, chart);
+      const yTop = this.timeToY(tile.endTime, songTime, chart);
 
       if (yBottom < -40 || yTop > h + 40) continue;
 
       const x = tile.lane * lw + padX;
       const tw = lw - padX * 2;
-      const th = Math.max(12, yBottom - yTop);
+      const th = Math.max(14, yBottom - yTop);
 
       const isFailedTile = failState && failState.tileId === tile.id;
 
@@ -710,7 +723,6 @@ export class MagicTilesRenderer {
       }
     }
 
-    // Live Endless speed pill under left edge of bar once speed > 1.0x
     if ((state.lap || 0) >= 1) {
       const rate = state.playbackRate || 1.15;
       const badgeText = `ENDLESS ${rate.toFixed(2)}×`;
@@ -885,17 +897,14 @@ export class MagicTilesRenderer {
     }
   }
 
-  /* ==================== ENDLESS INTERLUDE & CROWN SPEED BANNERS ==================== */
   _drawEndlessAndSpeedBanners(ctx, state) {
     const cx = this.width * 0.5;
 
-    // 1. Full-Width Magic Tiles 3 "ENDLESS" Black Plate during post-3-Star / lap gap
     if (state.interlude) {
       const il = state.interlude;
       const frac = Math.max(0, Math.min(1, il.elapsed / Math.max(0.1, il.duration)));
       const remSec = Math.max(1, Math.ceil(il.duration - il.elapsed));
 
-      // Smooth fade-in and fade-out
       let alpha = 1;
       if (il.elapsed < 0.35) alpha = il.elapsed / 0.35;
       else if (il.duration - il.elapsed < 0.35) alpha = Math.max(0, (il.duration - il.elapsed) / 0.35);
@@ -906,7 +915,6 @@ export class MagicTilesRenderer {
       ctx.save();
       ctx.globalAlpha = alpha;
 
-      // Iconic sleek dark horizontal plate
       const plateGrad = ctx.createLinearGradient(0, plateY, this.width, plateY);
       plateGrad.addColorStop(0, 'rgba(6, 8, 18, 0.72)');
       plateGrad.addColorStop(0.5, 'rgba(10, 12, 24, 0.92)');
@@ -914,7 +922,6 @@ export class MagicTilesRenderer {
       ctx.fillStyle = plateGrad;
       ctx.fillRect(0, plateY, this.width, plateH);
 
-      // Luminous top & bottom neon trim lines
       const trimGrad = ctx.createLinearGradient(0, 0, this.width, 0);
       trimGrad.addColorStop(0, 'rgba(255, 92, 200, 0.1)');
       trimGrad.addColorStop(0.5, '#ffd847');
@@ -923,7 +930,6 @@ export class MagicTilesRenderer {
       ctx.fillRect(0, plateY, this.width, 2.5);
       ctx.fillRect(0, plateY + plateH - 2.5, this.width, 2.5);
 
-      // Bold Title ("ENDLESS")
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = `900 ${Math.round(Math.min(42, this.width * 0.105))}px "Titillium Web", -apple-system, sans-serif`;
@@ -934,12 +940,10 @@ export class MagicTilesRenderer {
       ctx.fillStyle = titleGrad;
       ctx.fillText(il.title, cx, plateY + 44);
 
-      // Subtitle ("3 STARS CLEAR • SPEED UP 1.15×")
       ctx.font = '800 13px "Titillium Web", -apple-system, sans-serif';
       ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
       ctx.fillText(il.subtitle, cx, plateY + 78);
 
-      // Countdown progress track + remaining seconds
       const barW = Math.min(220, this.width * 0.58);
       const barX = cx - barW * 0.5;
       const barY = plateY + 104;
@@ -959,7 +963,6 @@ export class MagicTilesRenderer {
       return;
     }
 
-    // 2. Non-blocking Crown Speed-Up Callout during live play
     if (state.speedBanner) {
       const sb = state.speedBanner;
       const t = sb.age / sb.duration;
