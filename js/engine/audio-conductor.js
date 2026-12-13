@@ -1,10 +1,9 @@
 /**
  * Magic Tiles Studio — Zero-Drift Web Audio Conductor
  *
- * Drives gameplay strictly from AudioContext.currentTime (hardware DSP clock),
- * supports automatic baseLatency + outputLatency compensation, manual Bluetooth
- * sync offset, negative lead-in countdown, seamless pause/resume, interactive
- * vocal/lead-band ducking on misses, and 1 kHz calibration metronome ticks.
+ * Uses an anchored DSP clock (anchorCtxTime, anchorSongTime) so live
+ * mid-song playbackRate ramps (Endless Mode / Crown speed-ups) stay
+ * sample-accurate with zero visual-audio drift.
  */
 
 export class AudioConductor {
@@ -19,7 +18,8 @@ export class AudioConductor {
     this.isPlaying = false;
     this.isPaused = false;
 
-    this.dspOrigin = 0;         // ctx.currentTime corresponding to rawSongTime = 0
+    this.anchorCtxTime = 0;     // ctx.currentTime at anchorSongTime
+    this.anchorSongTime = 0;    // buffer time (sec) at anchorCtxTime
     this.pausedRawTime = 0;     // rawSongTime snapshot when paused
     this.playbackRate = 1.0;
 
@@ -35,7 +35,6 @@ export class AudioConductor {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
 
-      // Peaking EQ centered on lead vocal / melody presence (1.4 kHz) for miss ducking
       this.duckFilter = this.ctx.createBiquadFilter();
       this.duckFilter.type = 'peaking';
       this.duckFilter.frequency.value = 1400;
@@ -81,7 +80,6 @@ export class AudioConductor {
   async decodeAudioBlob(blob) {
     const ctx = await this.ensureContext();
     const arrayBuffer = await blob.arrayBuffer();
-    // Copy slice so decodeAudioData never detaches a caller-held buffer
     return await ctx.decodeAudioData(arrayBuffer.slice(0));
   }
 
@@ -94,20 +92,15 @@ export class AudioConductor {
     return this.buffer ? this.buffer.duration : 0;
   }
 
-  /**
-   * Starts playback from `startAtSec` (negative value creates a smooth lead-in
-   * before sample 0 begins playing through the hardware audio queue).
-   */
   async start({ leadInSec = 1.8, playbackRate = 1.0, startAtSec = null } = {}) {
     if (!this.buffer) throw new Error('No audio buffer loaded in AudioConductor.');
     const ctx = await this.ensureContext();
 
     this._stopSourceOnly();
 
-    this.playbackRate = Math.max(0.5, Math.min(2.0, playbackRate));
+    this.playbackRate = Math.max(0.5, Math.min(2.2, Number(playbackRate) || 1.0));
     const initialRawTime = startAtSec !== null ? startAtSec : -Math.max(0, leadInSec);
 
-    // Reset filter and master gain cleanly
     const now = ctx.currentTime;
     this.duckFilter.gain.cancelScheduledValues(now);
     this.duckFilter.gain.setValueAtTime(0, now);
@@ -119,9 +112,30 @@ export class AudioConductor {
     this.isPaused = false;
   }
 
+  /**
+   * Seamlessly shifts playback speed mid-song (e.g., crossing Crown 1 / Crown 2)
+   * without introducing any clock jump or audio-visual desync.
+   */
+  setPlaybackRate(newRate) {
+    const clamped = Math.max(0.5, Math.min(2.2, Number(newRate) || 1.0));
+    if (!this.ctx || !this.source || !this.isPlaying || this.isPaused) {
+      this.playbackRate = clamped;
+      return;
+    }
+
+    const now = this.ctx.currentTime;
+    const currentPos = this.anchorSongTime + (now - this.anchorCtxTime) * this.playbackRate;
+    this.anchorCtxTime = now;
+    this.anchorSongTime = currentPos;
+    this.playbackRate = clamped;
+
+    this.source.playbackRate.cancelScheduledValues(now);
+    this.source.playbackRate.setValueAtTime(clamped, now);
+  }
+
   _scheduleBufferFrom(rawTimeSec) {
     const ctx = this.ctx;
-    const now = ctx.currentTime + 0.025; // Small scheduling cushion avoids glitchy instant start
+    const now = ctx.currentTime + 0.025;
     const rate = this.playbackRate;
 
     const src = ctx.createBufferSource();
@@ -139,13 +153,14 @@ export class AudioConductor {
     };
 
     if (rawTimeSec < 0) {
-      // Negative lead-in: audio starts when rawSongTime hits 0
       const waitWallSec = (-rawTimeSec) / rate;
-      this.dspOrigin = now + waitWallSec;
-      src.start(this.dspOrigin, 0);
+      this.anchorCtxTime = now + waitWallSec;
+      this.anchorSongTime = 0;
+      src.start(this.anchorCtxTime, 0);
     } else {
       const clampedOffset = Math.min(Math.max(0, rawTimeSec), Math.max(0, this.buffer.duration - 0.02));
-      this.dspOrigin = now - clampedOffset / rate;
+      this.anchorCtxTime = now;
+      this.anchorSongTime = clampedOffset;
       src.start(now, clampedOffset);
     }
 
@@ -159,7 +174,7 @@ export class AudioConductor {
         this.source.onended = null;
         this.source.stop();
       } catch {
-        // Ignore already-stopped AudioBufferSourceNode
+        // Ignore already-stopped source
       }
       try {
         this.source.disconnect();
@@ -191,28 +206,18 @@ export class AudioConductor {
     this.pausedRawTime = 0;
   }
 
-  /**
-   * Uncompensated hardware audio playback clock (seconds).
-   */
   getRawAudioTime() {
-    if (!this.isPlaying) return this.pausedRawTime;
-    if (this.isPaused || !this.ctx) return this.pausedRawTime;
-    return (this.ctx.currentTime - this.dspOrigin) * this.playbackRate;
+    if (!this.isPlaying || this.isPaused || !this.ctx) return this.pausedRawTime;
+    return this.anchorSongTime + (this.ctx.currentTime - this.anchorCtxTime) * this.playbackRate;
   }
 
-  /**
-   * Latency-compensated song time aligned to what reaches the player's ears.
-   * Positive manualOffsetMs shifts audio-visual alignment later (for Bluetooth lag).
-   */
   getSongTime() {
     const raw = this.getRawAudioTime();
     const totalOffsetSec = this.getHardwareLatencySec() + (this.manualOffsetMs / 1000);
-    return raw - totalOffsetSec;
+    // Scale wall-clock output latency by playbackRate so sync holds at 1.15x–2.0x speed
+    return raw - totalOffsetSec * this.playbackRate;
   }
 
-  /**
-   * Briefly ducks center vocal/melody presence when a player misses or drops a Long Tile.
-   */
   triggerMissDuck(durationSec = 0.28) {
     if (!this.stemDuckEnabled || !this.ctx || !this.duckFilter || !this.masterGain) return;
     const now = this.ctx.currentTime;
@@ -228,9 +233,6 @@ export class AudioConductor {
     this.masterGain.gain.linearRampToValueAtTime(1.0, now + durationSec);
   }
 
-  /**
-   * Smoothly cuts the song and plays a crisp low fail thud on Game Over.
-   */
   triggerFailCut() {
     if (!this.ctx) {
       this.stop();
@@ -243,7 +245,6 @@ export class AudioConductor {
       this.masterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
     }
 
-    // Brief dissonant low fail cue (classic Piano Tiles fail impact)
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'triangle';
@@ -262,8 +263,31 @@ export class AudioConductor {
   }
 
   /**
-   * Synthesizes a precision 1 kHz / 45 ms beep for the Latency Calibration metronome.
+   * Bright rising arpeggio chime played on 3-Star clear & Crown speed-up milestones.
    */
+  playSpeedUpChime(high = false) {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const notes = high ? [659.25, 880, 1174.66] : [523.25, 659.25, 783.99];
+
+    notes.forEach((freq, idx) => {
+      const t = now + idx * 0.065;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(0.16, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.24);
+
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.26);
+    });
+  }
+
   playCalibrationBeep(whenCtxTime) {
     if (!this.ctx) return;
     const t = whenCtxTime ?? this.ctx.currentTime;
