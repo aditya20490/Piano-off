@@ -2,7 +2,7 @@
  * Magic Tiles Studio — 7-Stage Offline Chart Mastering Engine
  *
  * Stage 1: Stereo STFT, Mid-Side Center Isolation & HPSS (via dsp-core.js)
- * Stage 2: Variable-Tempo Beat & Downbeat DP Tracker + Auto baseBeats
+ * Stage 2: Constant-Tempo Precision BPM + Phase-Locked Downbeat Grid
  * Stage 3: Macro Song Structure Segmentation (Intro/Verse/Chorus/Drop) & Motif Groups
  * Stage 4: Hierarchical Vocal / Rap / Melody / Drum Salience Router + YIN Pitch
  * Stage 5: Zero-Gap Beat-Coordinate Geometry & Acoustic Long-Tile Sustains
@@ -18,7 +18,6 @@ import {
   normalizeEnvelope,
   smoothArray,
   adaptiveThreshold,
-  pickPeaks,
   cosineSimilarity
 } from './dsp-core.js';
 
@@ -80,12 +79,12 @@ export function masterSongChart({
   const features = extractSpectralFeatures(streams, report);
   report(1, 20, 'Spectral & HPSS stem features ready.');
 
-  // ==================== STAGE 2: BEAT & DOWNBEAT DP TRACKING ====================
-  report(2, 23, 'Estimating tempo & tracking variable-tempo beat grid...');
+  // ==================== STAGE 2: CONSTANT-TEMPO BEAT & DOWNBEAT GRID ====================
+  report(2, 23, 'Estimating constant BPM & locking beat phase...');
   const rhythm = trackBeatsAndDownbeats(features, scale, report);
   const baseBeats = computeAutoBaseBeats(rhythm.bpm, diffKey);
   const tps = (rhythm.bpm / 60) / baseBeats;
-  report(2, 36, `Locked ${rhythm.bpm.toFixed(1)} BPM (${tps.toFixed(2)} TPS, baseBeats=${baseBeats})`);
+  report(2, 36, `Locked constant ${rhythm.bpm.toFixed(2)} BPM (${tps.toFixed(2)} TPS)`);
 
   // ==================== STAGE 3: MACRO SONG STRUCTURE ====================
   report(3, 39, 'Segmenting Intro, Verse, Chorus & recurring motifs...');
@@ -115,11 +114,10 @@ export function masterSongChart({
   tiles = qa.tiles;
   report(7, 100, 'Chart mastered and verified.');
 
-  // Compute 3-Star progress checkpoints aligned to real song sections
   const starCheckpoints = computeStarCheckpoints(sections, rhythm.duration);
 
   return {
-    version: 2,
+    version: 3,
     duration: rhythm.duration,
     bpm: Number(rhythm.bpm.toFixed(2)),
     rawBpm: Number(rhythm.rawBpm.toFixed(2)),
@@ -138,12 +136,11 @@ export function masterSongChart({
 }
 
 /* ==========================================================================
-   STAGE 2: VARIABLE-TEMPO BEAT & DOWNBEAT DP TRACKER
+   STAGE 2: CONSTANT-TEMPO PRECISION BPM + PHASE-LOCKED BEAT GRID
    ========================================================================== */
 function trackBeatsAndDownbeats(features, tempoScale, report) {
   const { numFrames, fps, duration, percFlux, kickFlux, snareFlux, totalFlux, melodyFlux, bassEnergy, chroma } = features;
 
-  // Build composite beat activation envelope (heavily favors percussive & kick/snare groove, falls back to melody for solo piano)
   const beatEnv = new Float32Array(numFrames);
   let percSum = 0;
   let melSum = 0;
@@ -161,14 +158,13 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
   }
   const smoothBeat = normalizeEnvelope(smoothArray(beatEnv, 1));
 
-  // Global Tempo Estimation via Perceptually-Weighted Autocorrelation (55 - 205 BPM)
+  // 2A. Global Tempo Estimation via Perceptually-Weighted Autocorrelation (55 - 205 BPM)
   const minBpm = 55;
   const maxBpm = 205;
   const minLag = Math.max(8, Math.floor((60 * fps) / maxBpm));
   const maxLag = Math.min(Math.floor(numFrames * 0.25), Math.ceil((60 * fps) / minBpm));
 
   const acf = new Float32Array(maxLag + 1);
-  // Downsample stride for fast autocorrelation on long tracks (>5 min)
   const sampleStride = numFrames > 25000 ? 2 : 1;
 
   for (let lag = minLag; lag <= maxLag; lag++) {
@@ -181,13 +177,11 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
     acf[lag] = cnt > 0 ? sum / cnt : 0;
   }
 
-  // Octave-folded tempo scoring with gentle perceptual prior around 120 BPM
   let bestLag = Math.round((60 * fps) / 120);
   let bestScore = -1;
 
   for (let lag = minLag; lag <= maxLag; lag++) {
     const bpm = (60 * fps) / lag;
-    // Log-normal perceptual prior peaking near 118 BPM (avoids half/double tempo traps)
     const logRatio = Math.log2(bpm / 118);
     const prior = Math.exp(-0.5 * (logRatio / 0.58) * (logRatio / 0.58));
 
@@ -206,7 +200,6 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
     }
   }
 
-  // Parabolic refinement on raw autocorrelation peak
   if (bestLag > minLag && bestLag < maxLag) {
     const y0 = acf[bestLag - 1];
     const y1 = acf[bestLag];
@@ -219,102 +212,81 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
   }
 
   const rawBpm = clamp((60 * fps) / Math.max(1, bestLag), 55, 210);
-  const targetBpm = clamp(rawBpm * tempoScale, 45, 240);
-  const targetPeriod = (60 * fps) / targetBpm;
+  const coarseBpm = clamp(rawBpm * tempoScale, 45, 240);
+  const coarseIbi = 60 / coarseBpm;
 
-  report(2, 29, `DP beat tracking around ${targetBpm.toFixed(1)} BPM...`);
+  report(2, 29, `Fine-locking constant BPM & phase around ${coarseBpm.toFixed(1)} BPM...`);
 
-  // Ellis Dynamic Programming Beat Tracker (with CASM-inspired tempo elasticity)
-  const cumScore = new Float32Array(numFrames);
-  const backLink = new Int32Array(numFrames);
-  backLink.fill(-1);
-
-  // Tightness weight: higher when autocorrelation periodicity is strong, softer on rubato acoustic tracks
-  const maxAcf = acf[Math.round(clamp(bestLag, minLag, maxLag))] || 0.01;
-  const meanAcf = acf.reduce((a, b) => a + b, 0) / Math.max(1, maxLag - minLag + 1);
-  const periodicity = clamp(maxAcf / Math.max(1e-5, meanAcf), 1, 6);
-  const lambda = 4.5 + periodicity * 1.65;
-
-  const winLo = Math.max(4, Math.round(targetPeriod * 0.55));
-  const winHi = Math.max(winLo + 2, Math.round(targetPeriod * 1.55));
-
-  for (let t = 0; t < numFrames; t++) {
-    let bestPrev = -1;
-    let bestPrevScore = -1e9;
-    const pStart = Math.max(0, t - winHi);
-    const pEnd = t - winLo;
-
-    if (pEnd >= 0) {
-      for (let p = pStart; p <= pEnd; p++) {
-        const dt = t - p;
-        const logDev = Math.log(dt / targetPeriod);
-        const penalty = -lambda * logDev * logDev;
-        const cand = cumScore[p] + penalty;
-        if (cand > bestPrevScore) {
-          bestPrevScore = cand;
-          bestPrev = p;
+  // 2B. Two-pass fine constant-BPM & phase sweep (prevents any long-song drift or mid-song wobble)
+  const evalGridScore = (ibi, phaseSec) => {
+    let score = 0;
+    let cnt = 0;
+    for (let t = phaseSec; t < duration; t += ibi) {
+      const f = Math.round(t * fps);
+      if (f >= 0 && f < numFrames) {
+        // Sample main beat + half-beat subdivision for crisp grid lock
+        score += smoothBeat[f];
+        const fHalf = Math.round((t + ibi * 0.5) * fps);
+        if (fHalf >= 0 && fHalf < numFrames) {
+          score += 0.35 * smoothBeat[fHalf];
         }
+        cnt++;
       }
     }
+    return cnt > 0 ? score / cnt : 0;
+  };
 
-    if (bestPrev >= 0 && bestPrevScore > 0) {
-      cumScore[t] = smoothBeat[t] + bestPrevScore;
-      backLink[t] = bestPrev;
-    } else {
-      cumScore[t] = smoothBeat[t];
-      backLink[t] = -1;
+  // Pass 1: ±2.0% IBI search across 33 steps × 16 phase steps
+  let bestIbi = coarseIbi;
+  let bestPhase = 0;
+  let bestGridScore = -1;
+
+  for (let s = -16; s <= 16; s++) {
+    const candIbi = coarseIbi * (1 + s * 0.00125);
+    for (let p = 0; p < 16; p++) {
+      const candPhase = (p / 16) * candIbi;
+      const sc = evalGridScore(candIbi, candPhase);
+      if (sc > bestGridScore) {
+        bestGridScore = sc;
+        bestIbi = candIbi;
+        bestPhase = candPhase;
+      }
     }
   }
 
-  // Backtrack from highest-scoring frame near end of track
-  let endFrame = numFrames - 1;
-  let maxEnd = -1e9;
-  const tailStart = Math.max(0, numFrames - Math.round(targetPeriod * 2.5));
-  for (let t = tailStart; t < numFrames; t++) {
-    if (cumScore[t] > maxEnd) {
-      maxEnd = cumScore[t];
-      endFrame = t;
+  // Pass 2: Ultra-fine ±0.16% IBI search × fine ~3ms phase window around Pass 1 winner
+  const centerIbi = bestIbi;
+  const centerPhase = bestPhase;
+  for (let s = -8; s <= 8; s++) {
+    const candIbi = centerIbi * (1 + s * 0.0002);
+    for (let p = -10; p <= 10; p++) {
+      let candPhase = centerPhase + p * 0.003;
+      while (candPhase < 0) candPhase += candIbi;
+      while (candPhase >= candIbi) candPhase -= candIbi;
+      const sc = evalGridScore(candIbi, candPhase);
+      if (sc > bestGridScore) {
+        bestGridScore = sc;
+        bestIbi = candIbi;
+        bestPhase = candPhase;
+      }
     }
   }
 
+  const trackedBpm = clamp(60 / bestIbi, 45, 240);
+
+  // Build strictly uniform constant-tempo beat timeline
+  const beats = [];
   const beatFrames = [];
-  let cur = endFrame;
-  while (cur >= 0) {
-    beatFrames.push(cur);
-    cur = backLink[cur];
+  for (let t = bestPhase; t <= duration + bestIbi * 0.25; t += bestIbi) {
+    beats.push(t);
+    beatFrames.push(clamp(Math.round(t * fps), 0, numFrames - 1));
   }
-  beatFrames.reverse();
-
-  // Fill leading/trailing beats cleanly so the grid spans [0 .. duration]
-  const stepF = targetPeriod;
-  while (beatFrames.length > 0 && beatFrames[0] > stepF * 1.05) {
-    beatFrames.unshift(Math.max(0, Math.round(beatFrames[0] - stepF)));
-  }
-  if (beatFrames.length === 0) {
-    for (let f = 0; f < numFrames; f += Math.max(1, Math.round(stepF))) {
-      beatFrames.push(f);
-    }
-  }
-  while (beatFrames[beatFrames.length - 1] + stepF * 0.95 < numFrames - 1) {
-    beatFrames.push(Math.min(numFrames - 1, Math.round(beatFrames[beatFrames.length - 1] + stepF)));
-  }
-
-  // Convert beat frames to seconds & refine median BPM from tracked intervals
-  const beats = beatFrames.map((f) => f / fps);
-  const intervals = [];
-  for (let i = 1; i < beats.length; i++) {
-    const dt = beats[i] - beats[i - 1];
-    if (dt > 0.18 && dt < 1.6) intervals.push(dt);
-  }
-  intervals.sort((a, b) => a - b);
-  const medianIbi = intervals.length > 0 ? intervals[intervals.length >> 1] : 60 / targetBpm;
-  const trackedBpm = clamp(60 / medianIbi, 45, 240);
 
   // Detect 4/4 Downbeat Phase (0..3) using bass + kick + harmonic chroma change
   const phaseScores = [0, 0, 0, 0];
   for (let i = 0; i < beatFrames.length; i++) {
-    const f = clamp(Math.round(beatFrames[i]), 0, numFrames - 1);
-    const prevF = i > 0 ? clamp(Math.round(beatFrames[i - 1]), 0, numFrames - 1) : f;
+    const f = beatFrames[i];
+    const prevF = i > 0 ? beatFrames[i - 1] : f;
     const chromaChange = 1 - cosineSimilarity(chroma, f * 12, prevF * 12, 12);
     const weight =
       0.42 * kickFlux[f] +
@@ -334,37 +306,14 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
     downbeats.push(beats[i]);
   }
 
-  // Exact piecewise-linear beat<->time mapper
-  const beatToTime = (b) => {
-    if (beats.length === 0) return b * medianIbi;
-    if (b <= 0) return beats[0] + b * medianIbi;
-    const last = beats.length - 1;
-    if (b >= last) return beats[last] + (b - last) * medianIbi;
-    const i0 = Math.floor(b);
-    const frac = b - i0;
-    return beats[i0] * (1 - frac) + beats[i0 + 1] * frac;
-  };
-
-  const timeToBeat = (t) => {
-    if (beats.length === 0) return t / medianIbi;
-    if (t <= beats[0]) return (t - beats[0]) / medianIbi;
-    const last = beats.length - 1;
-    if (t >= beats[last]) return last + (t - beats[last]) / medianIbi;
-    let lo = 0;
-    let hi = last;
-    while (lo + 1 < hi) {
-      const mid = (lo + hi) >> 1;
-      if (beats[mid] <= t) lo = mid;
-      else hi = mid;
-    }
-    const span = Math.max(1e-6, beats[hi] - beats[lo]);
-    return lo + (t - beats[lo]) / span;
-  };
+  const firstBeat = beats.length > 0 ? beats[0] : 0;
+  const beatToTime = (b) => firstBeat + b * bestIbi;
+  const timeToBeat = (t) => (t - firstBeat) / bestIbi;
 
   return {
     bpm: trackedBpm,
     rawBpm,
-    medianIbi,
+    medianIbi: bestIbi,
     beats,
     beatFrames,
     downbeats,
@@ -377,7 +326,6 @@ function trackBeatsAndDownbeats(features, tempoScale, report) {
 }
 
 function computeAutoBaseBeats(bpm, difficulty) {
-  // Derived from TPS = (BPM / 60) / baseBeats so scroll speed stays readable (2.8 - 6.6 TPS)
   if (bpm >= 185) return 1.0;
   if (bpm <= 72) return difficulty === 'normal' ? 0.5 : 0.25;
   return 0.5;
@@ -387,7 +335,6 @@ function computeAutoBaseBeats(bpm, difficulty) {
    STAGE 3: MACRO SONG STRUCTURE SEGMENTATION & MOTIF CLUSTERING
    ========================================================================== */
 function segmentSongStructure(features, rhythm) {
-  const { numFrames, fps, rms, bassEnergy, vocalEnergy, percEnergy, chroma } = features;
   const { beats, downbeatPhase, duration } = rhythm;
 
   if (beats.length < 16) {
@@ -404,7 +351,6 @@ function segmentSongStructure(features, rhythm) {
     }];
   }
 
-  // Group beats into 4-bar phrases (16 beats); use 2-bar (8 beats) for short tracks (< 70s)
   const phraseBeats = duration < 70 ? 8 : 16;
   const phrases = [];
   const startB = downbeatPhase;
@@ -422,12 +368,10 @@ function segmentSongStructure(features, rhythm) {
     }
   }
 
-  // Compute global energy statistics
   const energies = phrases.map((p) => p.energy).slice().sort((a, b) => a - b);
   const p60 = energies[Math.floor(energies.length * 0.6)] || 0.5;
   const p30 = energies[Math.floor(energies.length * 0.3)] || 0.25;
 
-  // Cluster recurring phrases into motifGroups via cosine similarity of (12-chroma + 4-band) descriptors
   const motifCenters = [];
   for (const p of phrases) {
     let bestGroup = -1;
@@ -447,7 +391,6 @@ function segmentSongStructure(features, rhythm) {
     }
   }
 
-  // Count how often each motif repeats (choruses repeat and have high energy)
   const groupCounts = new Map();
   for (const p of phrases) {
     groupCounts.set(p.motifGroup, (groupCounts.get(p.motifGroup) || 0) + 1);
@@ -471,7 +414,6 @@ function segmentSongStructure(features, rhythm) {
       label = 'bridge';
     }
 
-    // Visual theme phase: 1 = Pink/Magenta + floating musical notes (chorus/drop), 0 = Blue/Violet + glass diamonds
     const phase = (label === 'chorus' || label === 'drop') ? 1 : 0;
 
     return {
@@ -487,7 +429,6 @@ function segmentSongStructure(features, rhythm) {
     };
   });
 
-  // Guarantee at least one phase-1 (pink chorus/drop) visual lift on songs > 35s
   if (duration > 35 && !sections.some((s) => s.phase === 1)) {
     let loudest = 0;
     for (let i = 1; i < sections.length; i++) {
@@ -563,20 +504,17 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
   const totalBeats = beats.length - 1;
   if (totalBeats <= 1) return events;
 
-  // Estimate global noise floor to skip dead silence at song start/end
   const rmsSamples = [];
   const rStep = Math.max(1, Math.floor(numFrames / 1024));
   for (let i = 0; i < numFrames; i += rStep) rmsSamples.push(rms[i]);
   rmsSamples.sort((a, b) => a - b);
   const activeRmsFloor = Math.max(0.035, (rmsSamples[Math.floor(rmsSamples.length * 0.15)] || 0.02) * 1.25);
 
-  // Build adaptive thresholds for onset verification
   const vocalThresh = adaptiveThreshold(vocalFlux, 18, 1.15, 0.06);
   const melodyThresh = adaptiveThreshold(melodyFlux, 18, 1.15, 0.06);
   const percThresh = adaptiveThreshold(percFlux, 18, 1.18, 0.06);
   const totalThresh = adaptiveThreshold(totalFlux, 18, 1.12, 0.05);
 
-  // Helper to get active section for a beat
   const getSectionAtBeat = (b) => {
     for (let i = 0; i < sections.length; i++) {
       if (b >= sections[i].startBeat && b < sections[i].endBeat) return sections[i];
@@ -584,7 +522,6 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
     return sections[sections.length - 1];
   };
 
-  // Detect whether each 4-beat bar leans straight (4 slots/beat) or triplet (3 slots/beat)
   let lastEventTime = -10;
 
   for (let bIdx = 0; bIdx < totalBeats; bIdx++) {
@@ -593,7 +530,6 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
     const beatEnd = beatToTime(bIdx + 1);
     const beatDur = Math.max(0.15, beatEnd - beatStart);
 
-    // Skip dead silence / empty lead-in or fade-out
     const fStart = clamp(Math.floor(beatStart * fps), 0, numFrames - 1);
     const fEnd = clamp(Math.ceil(beatEnd * fps), fStart + 1, numFrames);
     let beatRmsMax = 0;
@@ -616,7 +552,6 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
 
     if (beatRmsMax < activeRmsFloor) continue;
 
-    // Choose subdivision for this beat: Straight (2 or 4) vs. Triplet (3)
     let subDiv = preset.allowSixteenths ? 4 : 2;
     if (preset.allowTriplets && beatDur >= 0.36) {
       const eStraight =
@@ -631,7 +566,6 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
       }
     }
 
-    // Hierarchical Layer Weights ("Who Owns the Tiles?")
     const vocalActive = beatVocalMean > 0.20;
     const isRapBeat = vocalActive && beatRapMean > 0.44;
     const isChorusOrDrop = sec.label === 'chorus' || sec.label === 'drop';
@@ -668,7 +602,6 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
       const pPeak = sampleLocalPeak(percFlux, fCenter, searchRad);
       const tPeak = sampleLocalPeak(totalFlux, fCenter, searchRad);
 
-      // Pitch jump onset bonus (crucial for smooth legato singing where amplitude barely spikes!)
       let pitchJumpBonus = 0;
       const fPrev = Math.max(0, fCenter - 3);
       const curMidi = sampleLocalMidi(f0Midi, voiced, fCenter, 2);
@@ -676,7 +609,6 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
       if (curMidi > 0 && prevMidi > 0 && Math.abs(curMidi - prevMidi) >= 1.5) {
         pitchJumpBonus = 0.28;
       } else if (curMidi > 0 && prevMidi === 0) {
-        // Fresh vocal/melodic phrase entrance
         pitchJumpBonus = 0.34;
       }
 
@@ -684,13 +616,12 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
       const vocalScore = vPeak + (vocalActive ? pitchJumpBonus : 0);
       const melodyScore = mPeak + (!vocalActive ? pitchJumpBonus * 0.85 : 0);
 
-      // Metric hierarchy prior: downbeats & main beats carry natural rhythmic gravity
       let metricPrior = 0;
       if (s === 0 && isDownbeat) metricPrior = 0.16;
       else if (s === 0) metricPrior = 0.09;
       else if (subDiv === 4 && s === 2) metricPrior = 0.04;
       else if (subDiv === 2 && s === 1) metricPrior = 0.04;
-      else metricPrior = -0.05; // 16ths / triplets must earn their place with real acoustic transients
+      else metricPrior = -0.05;
 
       const salience =
         wVocal * vocalScore +
@@ -698,7 +629,6 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
         wDrum * drumScore +
         metricPrior;
 
-      // Require genuine acoustic onset above adaptive floor (unless strong downbeat entrance)
       const passesAdaptive =
         vPeak >= vocalThresh[fCenter] * 0.78 ||
         mPeak >= melodyThresh[fCenter] * 0.78 ||
@@ -709,14 +639,12 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
       const isSubStrong = salience >= baseThresh && (passesAdaptive || (s === 0 && isDownbeat && rms[fCenter] > activeRmsFloor * 1.8));
       if (!isSubStrong) continue;
 
-      // Enforce physical thumb inter-onset spacing
       const dt = timeSec - lastEventTime;
       if (dt < preset.minInterOnsetSec) {
-        // Replace previous event only if this one is dramatically stronger & close
         if (events.length > 0 && salience > events[events.length - 1].salience + 0.24 && dt < 0.065) {
           events[events.length - 1] = makeRawEvent({
             beatPos, timeSec, salience, curMidi, isRapBeat, vocalScore, melodyScore, drumScore,
-            kPeak, sPeak, isDownbeat, isChorusOrDrop, sec, fCenter, features, pitch, rhythm, baseBeats
+            kPeak, sPeak, isDownbeat, isChorusOrDrop, sec, fCenter, features, pitch
           });
           lastEventTime = timeSec;
         }
@@ -725,13 +653,12 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
 
       events.push(makeRawEvent({
         beatPos, timeSec, salience, curMidi, isRapBeat, vocalScore, melodyScore, drumScore,
-        kPeak, sPeak, isDownbeat, isChorusOrDrop, sec, fCenter, features, pitch, rhythm, baseBeats
+        kPeak, sPeak, isDownbeat, isChorusOrDrop, sec, fCenter, features, pitch
       }));
       lastEventTime = timeSec;
     }
   }
 
-  // Fallback safeguard for extremely ambient / minimal tracks so chart is never sparse/empty
   if (events.length < Math.max(8, Math.floor(totalBeats * 0.35))) {
     const existingBeats = new Set(events.map((e) => Math.round(e.beatPos * 4)));
     for (let b = 0; b < totalBeats; b++) {
@@ -763,9 +690,8 @@ function extractSalientEvents(features, pitch, rhythm, sections, preset, baseBea
 
 function makeRawEvent({
   beatPos, timeSec, salience, curMidi, isRapBeat, vocalScore, melodyScore, drumScore,
-  kPeak, sPeak, isDownbeat, isChorusOrDrop, sec, fCenter, features, pitch, rhythm, baseBeats
+  kPeak, sPeak, isDownbeat, isChorusOrDrop, sec, fCenter, features, pitch
 }) {
-  // Determine dominant musical source tag
   let source = 'melody';
   if (vocalScore >= melodyScore && vocalScore >= drumScore * 0.9) {
     source = isRapBeat ? 'rap' : 'vocal';
@@ -773,10 +699,8 @@ function makeRawEvent({
     source = 'drum';
   }
 
-  // Estimate acoustic sustain duration (how long this vocal/melodic note truly holds)
   const sustainSec = measureAcousticSustain(fCenter, curMidi, source, features, pitch);
 
-  // Double Tile candidate: high-impact chorus/drop downbeats or heavy simultaneous vocal + kick/snare hits
   const hasHeavyHit = (kPeak > 0.58 || sPeak > 0.62) && (vocalScore > 0.38 || melodyScore > 0.42);
   const isDoubleCandidate =
     (isChorusOrDrop && isDownbeat && salience > 0.56) ||
@@ -813,16 +737,9 @@ function measureAcousticSustain(fStart, startMidi, source, features, pitch) {
   for (let d = 2; d < maxLookFrames; d++) {
     const f = fStart + d;
     const curE = Math.max(harmonicEnergy[f], vocalEnergy[f], rms[f] * 0.85);
-
-    // Stop sustain if energy drops below 42% of onset energy
     if (curE < initEnergy * 0.42) break;
-
-    // Stop sustain if a strong new harmonic/vocal attack occurs after minFrames
     if (d > minFrames && totalFlux[f] > 0.62 && totalFlux[f] > totalFlux[f - 1] * 1.35) break;
-
-    // Stop sustain if singing pitch shifts to a new note (>= 1.6 semitones)
     if (startMidi > 0 && voiced[f] && Math.abs(f0Midi[f] - startMidi) >= 1.6) break;
-
     holdFrames = d;
   }
 
@@ -833,12 +750,12 @@ function measureAcousticSustain(fStart, startMidi, source, features, pitch) {
    STAGE 5: ZERO-GAP BEAT GEOMETRY & LONG-TILE SUSTAINS
    ========================================================================== */
 function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, preset, baseBeats) {
-  const { beatToTime, timeToBeat, fps, rms, numFrames } = { ...rhythm, fps: features.fps, rms: features.rms, numFrames: features.numFrames };
+  const { beatToTime, timeToBeat } = rhythm;
+  const { fps, rms, numFrames } = features;
   const geo = [];
   const n = rawEvents.length;
   if (n === 0) return geo;
 
-  // Cap Double Tile density to preset maxDoubleRatio and avoid back-to-back doubles at very high speed
   const maxDoubles = Math.max(2, Math.floor(n * preset.maxDoubleRatio));
   const doubleCandidates = [];
   for (let i = 0; i < n; i++) {
@@ -851,7 +768,6 @@ function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, pres
   const chosenDoubles = new Set();
   for (const cand of doubleCandidates) {
     if (chosenDoubles.size >= maxDoubles) break;
-    // Prevent doubles faster than 280 ms apart unless Expert chorus
     const prevIdx = cand.idx - 1;
     const nextIdx = cand.idx + 1;
     const tooClosePrev = prevIdx >= 0 && chosenDoubles.has(prevIdx) &&
@@ -869,12 +785,10 @@ function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, pres
     const startBeat = ev.beatPos;
     const startTime = ev.timeSec;
 
-    // Available beat span before next event
     const gapBeats = next ? Math.max(0.05, next.beatPos - startBeat) : baseBeats;
     const gapUnits = gapBeats / baseBeats;
     const isDouble = chosenDoubles.has(i);
 
-    // Check if there is a true musical rest (low audio energy dip) between this note and next
     let hasAcousticRest = false;
     if (next && gapUnits > 1.35) {
       const midT = 0.5 * (startTime + next.timeSec);
@@ -891,13 +805,11 @@ function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, pres
     let attachedNext = false;
 
     if (isDouble) {
-      // Double Tiles are crisp 1.0-unit tiles (or scaled cleanly if tight)
       type = 'double';
       lengthUnits = Math.min(1.0, Math.max(0.85, gapUnits));
       endBeat = startBeat + lengthUnits * baseBeats;
       attachedNext = next !== null && Math.abs(gapUnits - lengthUnits) < 0.08;
     } else {
-      // Evaluate Long Tile sustain vs. Normal flush-attached tile
       const sustainBeats = ev.sustainSec > 0 ? Math.max(0, timeToBeat(startTime + ev.sustainSec) - startBeat) : 0;
       const sustainUnits = sustainBeats / baseBeats;
 
@@ -908,10 +820,8 @@ function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, pres
 
       if (qualifiesLong) {
         type = 'long';
-        // Leave clean visual release breathing if sustain ends well before next note, or attach flush if continuous
         const rawHoldUnits = Math.min(preset.maxHoldUnits, Math.max(preset.minHoldUnits, sustainUnits || gapUnits));
         if (next && Math.abs(gapUnits - rawHoldUnits) <= 0.45 && gapUnits <= preset.maxHoldUnits) {
-          // Exact 0px flush attachment to next tile!
           lengthUnits = gapUnits;
           endBeat = next.beatPos;
           attachedNext = true;
@@ -922,21 +832,16 @@ function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, pres
           attachedNext = next !== null && (next.beatPos - endBeat) / baseBeats < 0.08;
         }
       } else {
-        // Normal Tile:
-        // Zero-gap Magic Tiles / PT2 attachment rule:
-        // If gap to next tile is between 0.78 and 1.38 units (and no silence), attach 100% flush!
         type = 'normal';
         if (next && !hasAcousticRest && gapUnits >= 0.76 && gapUnits <= 1.38) {
           lengthUnits = gapUnits;
           endBeat = next.beatPos;
           attachedNext = true;
         } else if (next && gapUnits < 0.76) {
-          // Rapid 16th/triplet burst: snap to compact tile without vertical overlap across same lane
           lengthUnits = Math.max(0.62, gapUnits);
           endBeat = next.beatPos;
           attachedNext = true;
         } else {
-          // Genuine musical rest follows -> crisp 1.0 unit tile with clean open whitespace above
           lengthUnits = 1.0;
           endBeat = startBeat + baseBeats;
           attachedNext = false;
@@ -973,24 +878,20 @@ function buildZeroGapGeometry(rawEvents, features, pitch, rhythm, sections, pres
 /* ==========================================================================
    STAGE 6: MINIMAX VITERBI 4-LANE ERGONOMIC CHOREOGRAPHY + MOTIF LOCKING
    ========================================================================== */
-// State space per event:
-//  - Single / Long tile: 4 states => [0], [1], [2], [3]
-//  - Double tile:        2 states => [0, 2] (Lanes 1-3), [1, 3] (Lanes 2-4)
 const SINGLE_STATES = [[0], [1], [2], [3]];
 const DOUBLE_STATES = [[0, 2], [1, 3]];
 
-function choreographWithViterbi(geoEvents, sections, rhythm, baseBeats) {
+function choreographWithViterbi(geoEvents, sections) {
   const n = geoEvents.length;
   if (n === 0) return [];
 
-  // Partition events by musical section so motifGroups can lock & mirror repeated choruses/verses
   const bySection = new Map();
   for (const ev of geoEvents) {
     if (!bySection.has(ev.sectionId)) bySection.set(ev.sectionId, []);
     bySection.get(ev.sectionId).push(ev);
   }
 
-  const motifMemory = new Map(); // motifGroup -> { lanesByRelBeat: Array<{ relBeat, lanes }>, seenCount }
+  const motifMemory = new Map();
   const assignedStates = new Array(n);
 
   let prevTailState = null;
@@ -1000,7 +901,6 @@ function choreographWithViterbi(geoEvents, sections, rhythm, baseBeats) {
     const secEvents = bySection.get(sec.id);
     if (!secEvents || secEvents.length === 0) continue;
 
-    // Check if this section repeats a previously choreographed motifGroup
     const prevMotif = motifMemory.get(sec.motifGroup);
     const canReuseMotif =
       prevMotif &&
@@ -1009,7 +909,6 @@ function choreographWithViterbi(geoEvents, sections, rhythm, baseBeats) {
 
     let secStates;
     if (canReuseMotif) {
-      // Alternate horizontal mirroring (1<->4, 2<->3) on repeated laps/choruses just like Piano Tiles 2
       const mirror = (prevMotif.seenCount % 2) === 1;
       secStates = solveSectionViterbi(secEvents, prevTailState, prevTailEvent, prevMotif, sec.startBeat, mirror);
       prevMotif.seenCount++;
@@ -1034,7 +933,6 @@ function choreographWithViterbi(geoEvents, sections, rhythm, baseBeats) {
     prevTailEvent = secEvents[secEvents.length - 1];
   }
 
-  // Expand choreography states into individual renderable Tile objects
   const tiles = [];
   let nextTileId = 1;
   let nextGroupId = 1;
@@ -1071,11 +969,9 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
   const m = secEvents.length;
   const stateLists = secEvents.map((e) => (e.type === 'double' ? DOUBLE_STATES : SINGLE_STATES));
 
-  // Track both cumulative cost and minimax peak cost (blended objective for smooth difficulty curve)
   const dp = new Array(m);
   const back = new Array(m);
 
-  // Build quick lookup from motif template (relative beat -> preferred lanes)
   const getMotifTarget = (ev) => {
     if (!motifRef) return null;
     const rel = ev.startBeat - sectionStartBeat;
@@ -1092,7 +988,6 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
     return mirrorMotif ? best.map((l) => 3 - l) : best;
   };
 
-  // Initialize first event in section
   dp[0] = new Float64Array(stateLists[0].length);
   back[0] = new Int32Array(stateLists[0].length).fill(-1);
   const motif0 = getMotifTarget(secEvents[0]);
@@ -1103,14 +998,12 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
     if (prevTailState && prevTailEvent) {
       cost += transitionCost(prevTailEvent, prevTailState, secEvents[0], st, null);
     } else if (st.length === 1) {
-      // Gentle center bias on very first tile of the song
       cost += (st[0] === 1 || st[0] === 2) ? 0 : 0.35;
     }
     if (motif0 && !lanesEqual(st, motif0)) cost += 3.2;
     dp[0][s] = cost;
   }
 
-  // Forward Viterbi DP pass
   for (let i = 1; i < m; i++) {
     const curEv = secEvents[i];
     const prevEv = secEvents[i - 1];
@@ -1128,7 +1021,6 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
 
       for (let ps = 0; ps < prevStates.length; ps++) {
         const pSt = prevStates[ps];
-        // Peek 2 steps back via backpointer for trill / stair flow awareness
         const p2Idx = back[i - 1][ps];
         const p2St = i >= 2 && p2Idx >= 0 ? stateLists[i - 2][p2Idx] : null;
 
@@ -1141,7 +1033,7 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
       }
 
       if (motifTarget && !lanesEqual(st, motifTarget)) {
-        bestCost += 3.2; // Strong motif consistency lock while still respecting hard ergonomic bans
+        bestCost += 3.2;
       }
 
       dp[i][cs] = bestCost;
@@ -1149,7 +1041,6 @@ function solveSectionViterbi(secEvents, prevTailState, prevTailEvent, motifRef, 
     }
   }
 
-  // Backtrack optimal lane trajectory
   const chosen = new Array(m);
   let bestLast = 0;
   for (let s = 1; s < dp[m - 1].length; s++) {
@@ -1169,26 +1060,21 @@ function transitionCost(prevEv, prevLanes, curEv, curLanes, prev2Lanes) {
   const dt = Math.max(0.04, curEv.time - prevEv.time);
   const overlap = prevEv.endBeat > curEv.startBeat + 0.02;
 
-  // Hard Constraint 1: NEVER overlap two tiles in the same lane
   for (const pl of prevLanes) {
     if (curLanes.includes(pl)) {
       if (overlap) return 1e6;
     }
   }
 
-  // Hard Constraint 2: NEVER repeat the exact same single lane back-to-back
-  // (Classic Piano Tiles / Magic Tiles zero-gap visual clarity + prevents thumb jack stalls)
   if (prevLanes.length === 1 && curLanes.length === 1 && prevLanes[0] === curLanes[0]) {
     if (curEv.attachedPrev || dt < 0.48) return 1e5;
-    return 18.0; // Even after a long rest, strongly prefer switching lanes
+    return 18.0;
   }
 
-  // Double -> Double: strongly enforce alternating [0,2] <-> [1,3] Jumptrills!
   if (prevLanes.length === 2 && curLanes.length === 2) {
     return lanesEqual(prevLanes, curLanes) ? 45.0 : -1.2;
   }
 
-  // Double -> Single or Single -> Double (Hopscotch syncopation: [0,2] -> 1 -> [1,3])
   if (prevLanes.length !== curLanes.length) {
     let shared = 0;
     for (const l of curLanes) {
@@ -1198,7 +1084,6 @@ function transitionCost(prevEv, prevLanes, curEv, curLanes, prev2Lanes) {
     return -0.6;
   }
 
-  // Single -> Single ergonomic scoring (Thumb split: Left = 0,1 | Right = 2,3)
   const p = prevLanes[0];
   const c = curLanes[0];
   const pHand = p < 2 ? 0 : 1;
@@ -1207,46 +1092,36 @@ function transitionCost(prevEv, prevLanes, curEv, curLanes, prev2Lanes) {
 
   let cost = 0;
 
-  // 1. Hand Alternation (crucial on rapid streams, trills & rap flows)
   if (pHand === cHand) {
-    // Same-thumb shift (0<->1 or 2<->3)
-    if (dt < 0.16) cost += 7.5;      // Very fast same-thumb jump hurts flow
-    else if (dt < 0.25) cost += 2.6; // Moderate speed: prefer cross-thumb
-    else cost += 0.35;               // Comfortable tempo: smooth stairs welcome
+    if (dt < 0.16) cost += 7.5;
+    else if (dt < 0.25) cost += 2.6;
+    else cost += 0.35;
   } else {
-    // Cross-thumb alternation!
     if (dt < 0.26) cost -= 1.3;
-    // Slight preference against wide 0<->3 leap on very fast streams
     if (laneDist === 3 && dt < 0.20) cost += 1.1;
   }
 
-  // 2. Melodic Pitch-Contour Coupling (Rising pitch -> right, Falling pitch -> left)
   if (prevEv.midi > 0 && curEv.midi > 0) {
     const dMidi = curEv.midi - prevEv.midi;
     const dLane = c - p;
     if (Math.abs(dMidi) >= 1.5) {
       if (Math.sign(dMidi) === Math.sign(dLane)) {
-        cost -= 1.65; // Matches natural piano left-to-right contour
+        cost -= 1.65;
       } else {
         cost += 1.45;
       }
     } else if (Math.abs(dMidi) < 1.2 && dt < 0.26) {
-      // Repeated pitch on fast rhythm -> reward crisp cross-thumb trill!
       if (pHand !== cHand && laneDist <= 2) cost -= 1.0;
     }
   }
 
-  // 3. Pattern Momentum (Stairs & Controlled Trills vs. Stale Oscillation)
   if (prev2Lanes && prev2Lanes.length === 1) {
     const p2 = prev2Lanes[0];
     const step1 = p - p2;
     const step2 = c - p;
-
-    // Reward smooth stairs (0->1->2->3 or 3->2->1->0) when pitch moves smoothly
     if (Math.abs(step1) === 1 && step1 === step2 && dt >= 0.16) {
       cost -= 0.75;
     }
-    // Slight penalty for mindless 2-lane back-and-forth when tempo is relaxed (keeps all 4 lanes alive)
     if (c === p2 && dt > 0.28) {
       cost += 1.25;
     }
@@ -1265,16 +1140,13 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
   let repairedDoubles = 0;
   let repairedMonotony = 0;
 
-  // Sort strictly by start time, then lane
   tiles.sort((a, b) => (a.time - b.time) || (a.lane - b.lane));
 
-  // 7A. Global Grid-Phase Anchor Audit (ChartGenEval-style micro-shift scan: -45ms .. +45ms)
   const stepMs = 2;
   let bestShiftMs = 0;
   let bestEnergy = -1;
   let zeroEnergy = 0;
 
-  // Sample up to 240 tiles evenly for fast phase audit
   const stride = Math.max(1, Math.floor(tiles.length / 240));
   for (let shiftMs = -44; shiftMs <= 44; shiftMs += stepMs) {
     const shiftSec = shiftMs / 1000;
@@ -1284,7 +1156,6 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
       const f = clamp(Math.round(t * fps), 0, numFrames - 1);
       sum += totalFlux[f] * 0.65 + vocalFlux[f] * 0.35;
     }
-    // Gentle zero-shift anchor so we only shift when acoustic alignment genuinely improves
     const anchored = sum * (1 - Math.abs(shiftMs) * 0.0012);
     if (shiftMs === 0) zeroEnergy = anchored;
     if (anchored > bestEnergy) {
@@ -1293,7 +1164,6 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
     }
   }
 
-  // Apply global phase repair if consistent drift > 6ms and improves alignment >= 5%
   let appliedOffsetMs = 0;
   if (Math.abs(bestShiftMs) > 6 && bestEnergy > zeroEnergy * 1.05) {
     appliedOffsetMs = bestShiftMs;
@@ -1304,7 +1174,6 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
     }
   }
 
-  // 7B. Double-Tile Legal Pair Enforcement (strictly 0-2 or 1-3)
   const groups = new Map();
   for (const tile of tiles) {
     if (tile.groupId !== null) {
@@ -1326,18 +1195,15 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
     }
   }
 
-  // 7C. Per-Lane Overlap & Consecutive Same-Lane Single Self-Repair
   const lastTileInLane = [null, null, null, null];
   let prevSingle = null;
   const recentLanes = [];
 
   for (let i = 0; i < tiles.length; i++) {
     const t = tiles[i];
-
-    // Check overlap in current lane
     const prevInSame = lastTileInLane[t.lane];
+
     if (prevInSame && prevInSame.endTime > t.time + 0.015) {
-      // Trim previous tile if long, or relocate single tile to a free lane
       if (t.groupId === null) {
         const freeLane = findFreeLane(t.time, lastTileInLane, prevSingle ? prevSingle.lane : -1);
         if (freeLane !== -1) {
@@ -1355,7 +1221,6 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
       }
     }
 
-    // Check consecutive single-tile same-lane rule
     if (t.groupId === null && prevSingle && prevSingle.lane === t.lane && (t.time - prevSingle.time) < 0.45) {
       const alt = findFreeLane(t.time, lastTileInLane, prevSingle.lane);
       if (alt !== -1) {
@@ -1364,7 +1229,6 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
       }
     }
 
-    // 7D. Anti-Monotony Loop Breaker (break > 6-note strict ABABAB alternating lock on singles)
     if (t.groupId === null) {
       recentLanes.push(t.lane);
       if (recentLanes.length > 6) recentLanes.shift();
@@ -1390,14 +1254,12 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
     lastTileInLane[t.lane] = t;
   }
 
-  // Compute QA telemetry
   let longNotes = 0;
   let doubleCount = 0;
   let peakTps = 0;
   for (let i = 0; i < tiles.length; i++) {
     if (tiles[i].type === 'long') longNotes++;
     if (tiles[i].type === 'double') doubleCount++;
-    // Rolling 2-second peak note density
     let cnt = 0;
     const t0 = tiles[i].time;
     for (let j = i; j < tiles.length && tiles[j].time - t0 <= 2.0; j++) cnt++;
@@ -1428,7 +1290,6 @@ function runAutomatedQAAndRepair(tiles, features, rhythm, baseBeats, globalRapSc
 }
 
 function findFreeLane(timeSec, lastTileInLane, avoidLane, avoidSet = []) {
-  // Prefer opposite hand from avoidLane first
   const preferred = avoidLane < 2 ? [2, 3, 1, 0] : [1, 0, 2, 3];
   for (const lane of preferred) {
     if (lane === avoidLane || avoidSet.includes(lane)) continue;
@@ -1444,7 +1305,6 @@ function findFreeLane(timeSec, lastTileInLane, avoidLane, avoidSet = []) {
 }
 
 function computeStarCheckpoints(sections, duration) {
-  // Place 3 Star checkpoints near 33%, 66%, and 96% — snapped to real section starts when available
   const targets = [duration * 0.33, duration * 0.66, duration * 0.96];
   return targets.map((tgt, idx) => {
     if (idx === 2) return Number(tgt.toFixed(2));
@@ -1461,7 +1321,6 @@ function computeStarCheckpoints(sections, duration) {
   });
 }
 
-/* ==================== LOCAL HELPERS ==================== */
 function sampleLocalPeak(arr, center, rad) {
   const lo = Math.max(0, center - rad);
   const hi = Math.min(arr.length - 1, center + rad);
