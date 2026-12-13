@@ -2,11 +2,10 @@
  * Magic Tiles Studio — Core Gameplay Controller
  *
  * Authentic Magic Tiles 3 Mechanics:
- *  - Strictly constant scroll speed within each speed tier (zero beat-warping slowdowns)
- *  - Tap ANY visible black tile anywhere on screen (top, middle, or bottom) — never fail
- *    for tapping a black tile above the judgment line!
- *  - Accuracy grading: PERFECT right across the judgment line, GREAT nearby, COOL far above/below
- *  - Miss only triggers when an unhit black tile actually exits the bottom edge of the screen
+ *  - Strictly constant scroll speed within each speed tier
+ *  - Tap ANY visible black tile anywhere on screen — never fail for tapping above the line
+ *  - Runtime same-lane anti-stack sanitizer guarantees two tiles NEVER fuse in the same lane
+ *    (even on previously cached charts!)
  *  - Full Star -> Endless Gap -> Crown live speed-up progression
  */
 
@@ -26,7 +25,7 @@ const SPEED_TIERS = {
 const HIT_WINDOWS = {
   perfect: 0.070,                // ±70 ms wall-clock around judgment line
   great: 0.145,                  // ±145 ms wall-clock
-  lineCatchEarly: 0.235,         // For keyboard / thumbs parked on the white line
+  lineCatchEarly: 0.235,
   lineCatchLate: 0.235
 };
 
@@ -58,17 +57,14 @@ export class MagicTilesGame {
     this.rafId = null;
     this.lastFrameMs = 0;
 
-    // Constant-speed smoothed display clock locked tightly to hardware AudioContext
     this.displaySongTime = 0;
 
-    // Progression & Loop state
-    this.phase = 'playing';      // 'playing' | 'interlude'
-    this.lap = 0;                // 0 = Base Song (3 Stars), 1 = Crown Lap, 2+ = True Endless
+    this.phase = 'playing';
+    this.lap = 0;
     this.playbackRate = 1.0;
     this.interlude = null;
     this.speedBanner = null;
 
-    // Live gameplay metrics
     this.score = 0;
     this.combo = 0;
     this.maxCombo = 0;
@@ -78,12 +74,10 @@ export class MagicTilesGame {
     this.progress = 0;
     this.sectionPhase = 0;
 
-    // Multi-touch & re-touch state
     this.activePointers = new Map();
     this.activeKeys = new Map();
     this.recentLaneHits = new Float64Array(4);
 
-    // Fail / rollback animation state
     this.failState = null;
 
     this._bindEvents();
@@ -190,7 +184,7 @@ export class MagicTilesGame {
 
   _buildLapTiles(lapIndex) {
     const mirror = (lapIndex % 2) === 1;
-    this.tiles = (this.chart.tiles || []).map((t) => ({
+    const rawTiles = (this.chart.tiles || []).map((t) => ({
       ...t,
       lane: mirror ? (3 - t.lane) : t.lane,
       state: 'pending',
@@ -200,6 +194,111 @@ export class MagicTilesGame {
       tapRelY: 0.55,
       hitAtMs: 0
     }));
+    this.tiles = this._sanitizeSameLaneStacks(rawTiles);
+  }
+
+  /**
+   * Runtime anti-stack safeguard: guarantees NO two tiles in the same lane ever
+   * touch or fuse into what looks like a single Long Tile (heals cached charts too).
+   */
+  _sanitizeSameLaneStacks(tiles) {
+    if (!tiles || tiles.length < 2) return tiles;
+    tiles.sort((a, b) => (a.time - b.time) || (a.lane - b.lane));
+
+    const bpm = Math.max(40, (this.chart && this.chart.bpm) || 120);
+    const baseBeats = Math.max(0.125, (this.chart && this.chart.baseBeats) || 0.5);
+    const unitSec = (60 / bpm) * baseBeats;
+    const minGapSec = Math.max(0.12, unitSec * 0.45);
+
+    const rows = [];
+    let i = 0;
+    while (i < tiles.length) {
+      const cur = tiles[i];
+      if (cur.groupId !== null && i + 1 < tiles.length && tiles[i + 1].groupId === cur.groupId) {
+        const pair = [cur, tiles[i + 1]].sort((a, b) => a.lane - b.lane);
+        rows.push(pair);
+        i += 2;
+      } else {
+        rows.push([cur]);
+        i += 1;
+      }
+    }
+
+    const lastInLane = [null, null, null, null];
+    let prevRowLanes = [];
+    const clearance = (lane, tSec) => {
+      const prev = lastInLane[lane];
+      return prev ? (tSec - prev.endTime) : Infinity;
+    };
+
+    for (const row of rows) {
+      if (row.length === 2) {
+        const [t0, t1] = row;
+        const curPair = (t0.lane === 0 || t1.lane === 0) ? [0, 2] : [1, 3];
+        const altPair = curPair[0] === 0 ? [1, 3] : [0, 2];
+
+        const curMin = Math.min(clearance(curPair[0], t0.time), clearance(curPair[1], t1.time));
+        const altMin = Math.min(clearance(altPair[0], t0.time), clearance(altPair[1], t1.time));
+
+        if (curMin < minGapSec && altMin > curMin) {
+          t0.lane = altPair[0];
+          t1.lane = altPair[1];
+        }
+
+        for (const tk of row) {
+          const prev = lastInLane[tk.lane];
+          if (prev && tk.time - prev.endTime < minGapSec) {
+            const maxEnd = Math.max(prev.time + 0.06, tk.time - minGapSec);
+            if (prev.endTime > maxEnd) {
+              prev.endTime = Number(maxEnd.toFixed(4));
+              prev.duration = Number(Math.max(0.06, prev.endTime - prev.time).toFixed(4));
+            }
+          }
+          lastInLane[tk.lane] = tk;
+        }
+        prevRowLanes = [t0.lane, t1.lane];
+      } else {
+        const t = row[0];
+        const curClr = clearance(t.lane, t.time);
+        const immediateSame = prevRowLanes.includes(t.lane) && curClr < minGapSec * 1.5;
+
+        if (curClr < minGapSec || immediateSame) {
+          const prevRef = prevRowLanes.length > 0 ? prevRowLanes[0] : 1;
+          const order = prevRef < 2 ? [2, 3, 1, 0] : [1, 0, 2, 3];
+          let bestLane = t.lane;
+          let bestScore = -Infinity;
+
+          for (const lane of order) {
+            if (lane === t.lane) continue;
+            const c = clearance(lane, t.time);
+            const score =
+              (c >= minGapSec ? 100 : 0) +
+              (!prevRowLanes.includes(lane) ? 20 : 0) +
+              (((lane < 2) !== (prevRef < 2)) ? 4 : 0) +
+              Math.min(2.0, c);
+            if (score > bestScore) {
+              bestScore = score;
+              bestLane = lane;
+            }
+          }
+          t.lane = bestLane;
+        }
+
+        const prev = lastInLane[t.lane];
+        if (prev && t.time - prev.endTime < minGapSec) {
+          const maxEnd = Math.max(prev.time + 0.06, t.time - minGapSec);
+          if (prev.endTime > maxEnd) {
+            prev.endTime = Number(maxEnd.toFixed(4));
+            prev.duration = Number(Math.max(0.06, prev.endTime - prev.time).toFixed(4));
+          }
+        }
+
+        lastInLane[t.lane] = t;
+        prevRowLanes = [t.lane];
+      }
+    }
+
+    return tiles;
   }
 
   async start() {
@@ -317,7 +416,6 @@ export class MagicTilesGame {
   _updateGameplay(dtSec) {
     const hwSongTime = this.conductor.getSongTime();
 
-    // Smooth sub-frame clock for 90/120Hz mobile displays while staying strictly phase-locked to DSP audio
     const predicted = this.displaySongTime + dtSec * this.playbackRate;
     const drift = hwSongTime - predicted;
     if (Math.abs(drift) > 0.045) {
@@ -333,7 +431,6 @@ export class MagicTilesGame {
     this._updateMilestones(songTime, duration);
     this._updateActiveHolds(songTime);
 
-    // Check missed tiles ONLY when an unhit tile actually leaves the bottom edge of the screen
     const screenH = this.renderer.height;
     const unitH = this.renderer.unitTileHeight;
 
@@ -355,7 +452,6 @@ export class MagicTilesGame {
       }
     }
 
-    // End of current lap -> transition smoothly to Endless / next Crown speed lap
     const lastTileEnd = this.tiles.length > 0 ? this.tiles[this.tiles.length - 1].endTime : duration;
     const lapEndTime = Math.max(duration - 0.05, lastTileEnd + 0.35);
     if (hwSongTime >= Math.min(duration - 0.04, lapEndTime)) {
@@ -473,7 +569,6 @@ export class MagicTilesGame {
     if (!this.interlude) return;
     this.interlude.elapsed += dtSec;
 
-    // Glide cleared tail tiles off the bottom smoothly at constant speed
     this.displaySongTime += dtSec * this.playbackRate;
 
     if (this.interlude.elapsed >= this.interlude.duration && !this.interlude.starting) {
@@ -612,7 +707,6 @@ export class MagicTilesGame {
       if (target.type === 'long') {
         target.state = 'holding';
         target.holdProgress = 0.08;
-        // Start filling immediately from tap time so early holds above the line glide smoothly
         target.holdStartSongTime = Math.min(songTime, target.time);
         map.set(inputId, { lane, tile: target, lastTickSongTime: songTime });
       } else {
@@ -632,13 +726,11 @@ export class MagicTilesGame {
       return;
     }
 
-    // Re-touch immunity on freshly cleared lane
     if (nowMs - this.recentLaneHits[lane] < 200) {
       this.renderer.triggerLanePulse(lane, 0.35);
       return;
     }
 
-    // Re-touching an already-cleared frosted tile under your finger never fails
     for (let i = 0; i < this.tiles.length; i++) {
       const t = this.tiles[i];
       if (t.lane !== lane || t.state !== 'hit') continue;
@@ -650,7 +742,6 @@ export class MagicTilesGame {
       }
     }
 
-    // Ignore accidental taps before the first tile enters the screen
     const firstTime = this.tiles.length > 0 ? this.tiles[0].time : 0;
     const firstYBottom = this.renderer.timeToY(firstTime, songTime, this.chart);
     if (firstYBottom < 40) {
@@ -694,14 +785,12 @@ export class MagicTilesGame {
       if (t.state !== 'pending') continue;
 
       const yBottom = this.renderer.timeToY(t.time, songTime, this.chart);
-      // Tiles are sorted ascending by time -> once off top edge, no later tile is visible
       if (yBottom < -24) break;
       if (t.lane !== lane) continue;
 
       const yTop = this.renderer.timeToY(t.endTime, songTime, this.chart);
       if (yTop > this.renderer.height + 32) continue;
 
-      // 1. Direct touch on ANY visible black tile anywhere on the screen (top to bottom)
       if (localY >= yTop - 30 && localY <= yBottom + 36) {
         if (yBottom > directHitYBottom) {
           directHitYBottom = yBottom;
@@ -709,7 +798,6 @@ export class MagicTilesGame {
         }
       }
 
-      // 2. Judgment-line timing catch (for keyboard or thumbs parked on the white line)
       const delta = t.time - songTime;
       if (delta <= earlySongSec && delta >= -lateSongSec) {
         const dist = Math.abs(delta);
@@ -734,7 +822,6 @@ export class MagicTilesGame {
     }
     if (!isFinite(lowestTime)) return null;
 
-    // Lowest active row (includes simultaneous Double pair within 65ms)
     for (let i = 0; i < this.tiles.length; i++) {
       const t = this.tiles[i];
       if (t.state !== 'pending') continue;
@@ -745,7 +832,6 @@ export class MagicTilesGame {
       }
     }
 
-    // Fallback: direct tap on a visible black tile in this lane still never unfairly kills
     for (let i = 0; i < this.tiles.length; i++) {
       const t = this.tiles[i];
       if (t.state !== 'pending') continue;
