@@ -1,4 +1,4 @@
-const CACHE_NAME = 'magic-tiles-studio-v2';
+const CACHE_NAME = 'magic-tiles-studio-v3';
 const APP_SHELL = [
   './',
   './index.html',
