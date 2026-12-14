@@ -6,6 +6,7 @@
  *  - 7-Stage Offline Mastering Web Worker (analyzer/worker.js + main-thread fallback)
  *  - Zero-Drift Audio Conductor & Interactive 1 kHz Latency Calibration (audio-conductor.js)
  *  - Pixel-Accurate Magic Tiles 3 Renderer & Gameplay Loop (renderer.js, game.js)
+ *  - Continue / Revive flow from the exact lowest unhit tile
  *  - Offline PWA Service Worker registration (sw.js)
  */
 
@@ -83,6 +84,7 @@ const els = {
   resCool: document.getElementById('res-cool'),
   resMiss: document.getElementById('res-miss'),
   resChartMeta: document.getElementById('res-chart-meta'),
+  btnContinue: document.getElementById('btn-continue'),
   btnRetry: document.getElementById('btn-retry'),
   btnBackHome: document.getElementById('btn-back-home'),
 
@@ -109,11 +111,10 @@ const game = new MagicTilesGame({
   onStageClear: (res) => handleSessionFinished(res)
 });
 
-let activeSession = null; // { songId, title, chart }
+let activeSession = null;
 let activeWorker = null;
 let activeJobId = 0;
 
-// Metronome calibration state
 let calRunning = false;
 let calTimerId = null;
 let calBeepTimes = [];
@@ -130,7 +131,6 @@ function init() {
   window.addEventListener('resize', () => renderer.resize());
   window.addEventListener('orientationchange', () => setTimeout(() => renderer.resize(), 180));
 
-  // Auto-pause if user switches apps or locks phone mid-song
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && game.running && !game.paused && !game.failState) {
       openPauseModal();
@@ -141,7 +141,7 @@ function init() {
 function registerServiceWorker() {
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {
-      // Safe to ignore in local file previews
+      // Safe to ignore in local previews
     });
   }
 }
@@ -183,7 +183,6 @@ function applySettingsToEngines() {
 
 /* ==================== UI EVENT BINDINGS ==================== */
 function bindUIEvents() {
-  // File picker
   els.btnPickSong.addEventListener('click', () => {
     els.audioFileInput.value = '';
     els.audioFileInput.click();
@@ -195,7 +194,6 @@ function bindUIEvents() {
     await handlePickedAudioFile(file);
   });
 
-  // Difficulty / Mode / Tempo pills
   els.diffPills.forEach((btn) => {
     btn.addEventListener('click', () => {
       settings = saveSettings({ difficulty: btn.dataset.diff });
@@ -227,13 +225,11 @@ function bindUIEvents() {
     applySettingsToEngines();
   });
 
-  // Mastering Cancel
   els.btnCancelMaster.addEventListener('click', () => {
     cancelActiveWorker();
     showScreen('home');
   });
 
-  // Tap-to-Start Curtain (unlocks mobile Web Audio in direct user gesture)
   els.tapToStartOverlay.addEventListener('click', async () => {
     if (!activeSession) return;
     els.tapToStartOverlay.classList.add('hidden');
@@ -241,7 +237,6 @@ function bindUIEvents() {
     await game.start();
   });
 
-  // Pause & Offset Stepper
   els.btnPause.addEventListener('click', () => {
     if (!game.running || game.failState || game.ended) return;
     openPauseModal();
@@ -267,7 +262,18 @@ function bindUIEvents() {
     refreshLibrary();
   });
 
-  // Results Modal
+  // Results Modal — Continue from lowest unhit tile
+  if (els.btnContinue) {
+    els.btnContinue.addEventListener('click', async () => {
+      els.modalResults.classList.add('hidden');
+      await conductor.ensureContext();
+      const ready = game.prepareContinue();
+      if (!ready) {
+        restartActiveSession();
+      }
+    });
+  }
+
   els.btnRetry.addEventListener('click', () => {
     els.modalResults.classList.add('hidden');
     restartActiveSession();
@@ -280,7 +286,6 @@ function bindUIEvents() {
     refreshLibrary();
   });
 
-  // Calibration Modal
   els.btnOpenCalibrate.addEventListener('click', async () => {
     await conductor.ensureContext();
     els.calHwLatency.textContent = `${conductor.getHardwareLatencyMs()} ms`;
@@ -384,14 +389,12 @@ async function handlePickedAudioFile(file) {
   const songId = await computeSongFingerprint(file);
   const { difficulty, tempoScale } = settings;
 
-  // Check if this exact (song, difficulty, tempoScale) is already mastered in IndexedDB
   const cachedChart = await getCachedChart(songId, difficulty, tempoScale);
   if (cachedChart) {
     await decodeAndLaunch({ songId, title, audioBlob: file, chart: cachedChart });
     return;
   }
 
-  // Otherwise run the full 7-stage offline mastering pipeline
   await runMasteringFlow({
     songId,
     title,
@@ -422,7 +425,6 @@ async function launchSavedSong(songMeta) {
     return;
   }
 
-  // Player changed Difficulty or Tempo Grid -> re-master automatically from cached audio Blob
   await runMasteringFlow({
     songId: songMeta.id,
     title: songMeta.title,
@@ -456,7 +458,7 @@ async function runMasteringFlow({ songId, title, fileName, fileSize, audioBlob, 
       tempoScale
     });
 
-    if (!chart) return; // Cancelled by user
+    if (!chart) return;
 
     await saveSongBundle({
       songMeta: {
@@ -623,7 +625,6 @@ function restartActiveSession() {
 async function handleSessionFinished(result) {
   els.resTitle.textContent = result.cleared ? 'STAGE CLEAR!' : 'TRY AGAIN';
 
-  // Render earned Stars & Crowns
   const starsHtml = '★'.repeat(result.stars) + '<span style="opacity:0.25">' + '★'.repeat(3 - result.stars) + '</span>';
   const crownsHtml = result.crowns > 0 ? '&nbsp;' + '👑'.repeat(result.crowns) : '';
   els.resBadges.innerHTML = `<span style="color:#ffd847">${starsHtml}${crownsHtml}</span>`;
@@ -635,6 +636,16 @@ async function handleSessionFinished(result) {
   els.resGreat.textContent = String(result.counts.great);
   els.resCool.textContent = String(result.counts.cool);
   els.resMiss.textContent = String(result.counts.miss);
+
+  if (els.btnContinue) {
+    if (result.canContinue) {
+      els.btnContinue.classList.remove('hidden');
+      const rate = result.playbackRate || 1.0;
+      els.btnContinue.textContent = rate > 1.01 ? `CONTINUE (${rate.toFixed(2)}×)` : 'CONTINUE';
+    } else {
+      els.btnContinue.classList.add('hidden');
+    }
+  }
 
   const qa = result.chart && result.chart.qaReport ? result.chart.qaReport : null;
   if (qa) {
@@ -672,7 +683,7 @@ async function startCalibrationMetronome() {
   els.calTapStatus.textContent = 'Listen to 2 clicks, then tap on the beep (0 / 8)';
 
   const ctx = conductor.ctx;
-  const intervalSec = 0.6; // 100 BPM crisp metronome
+  const intervalSec = 0.6;
   let nextBeatTime = ctx.currentTime + 0.25;
 
   const schedule = () => {
@@ -692,7 +703,6 @@ function recordCalibrationTap() {
   if (!calRunning || !conductor.ctx || calBeepTimes.length === 0) return;
   const tapCtxTime = conductor.ctx.currentTime;
 
-  // Find nearest scheduled beep timestamp
   let nearestErrSec = Infinity;
   for (const bt of calBeepTimes) {
     const err = tapCtxTime - bt;
@@ -701,10 +711,8 @@ function recordCalibrationTap() {
     }
   }
 
-  // Reject wild accidental taps (> 260ms away)
   if (Math.abs(nearestErrSec) > 0.26) return;
 
-  // Subtract already-compensated hardware latency so manual offset captures remaining delay (e.g. Bluetooth)
   const residualMs = Math.round((nearestErrSec - conductor.getHardwareLatencySec()) * 1000);
   calOffsets.push(residualMs);
 
@@ -712,7 +720,6 @@ function recordCalibrationTap() {
   els.calTapStatus.textContent = `Captured ${count} / 8 beats...`;
 
   if (count >= 8) {
-    // Outlier rejection (±2σ) & median offset calculation
     const mean = calOffsets.reduce((a, b) => a + b, 0) / count;
     const variance = calOffsets.reduce((a, b) => a + (b - mean) ** 2, 0) / count;
     const std = Math.sqrt(variance) || 1;
