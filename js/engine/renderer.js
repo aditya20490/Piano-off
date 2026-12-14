@@ -1,11 +1,12 @@
 /**
  * Magic Tiles Studio — Pixel-Accurate Magic Tiles 3 Canvas Renderer
  *
- * Constant-velocity song-time projection (zero rubber-band speed wobble):
- *  - Tiles scroll at an exact constant px/sec rate per speed tier
- *  - Tile straddles the white judgment line cleanly right on the musical beat
+ * Includes:
+ *  - Constant-velocity song-time projection (zero rubber-band speed wobble)
  *  - 2-Phase Dynamic Background (Blue/Violet Diamonds -> Pink/Magenta Notes)
  *  - 3-Star + Flag + 3-Crown golden progress bar, Endless interlude & Crown speed banners
+ *  - Continue / Revive spotlight: dims playfield slightly and highlights the lowest pending
+ *    tile with a pulsing glow frame, bouncing chevron arrow, and TAP / HOLD prompt
  */
 
 const PHASE0_STOPS = [
@@ -127,18 +128,12 @@ export class MagicTilesRenderer {
     }
   }
 
-  /* ==================== CONSTANT-VELOCITY PROJECTION ==================== */
   getPxPerSongSec(chart) {
     const bpm = Math.max(40, (chart && chart.bpm) || 120);
     const baseBeats = Math.max(0.125, (chart && chart.baseBeats) || 0.5);
     return ((bpm / 60) / baseBeats) * this.unitTileHeight;
   }
 
-  /**
-   * Projects any song timestamp onto screen Y at a strictly constant velocity.
-   * At t === songTime, yBottom sits slightly below hitLineY so the black tile
-   * straddles right across the white judgment line on the exact beat.
-   */
   timeToY(t, songTime, chart) {
     const pxPerSongSec = this.getPxPerSongSec(chart);
     return this.hitLineY + this.hitAnchorOffset - (t - songTime) * pxPerSongSec;
@@ -253,7 +248,8 @@ export class MagicTilesRenderer {
 
   render(state, dtSec) {
     const dt = Math.min(0.05, Math.max(0.001, dtSec || 0.016));
-    this.bgTime += dt * (state.playbackRate || 1.0);
+    const ambientRate = state.continueTarget ? 0.35 : (state.playbackRate || 1.0);
+    this.bgTime += dt * ambientRate;
 
     const targetPhase = state.sectionPhase ? 1 : 0;
     this.phaseBlend += (targetPhase - this.phaseBlend) * Math.min(1, dt * 2.2);
@@ -266,7 +262,7 @@ export class MagicTilesRenderer {
 
     const ctx = this.ctx;
 
-    this._drawBackground(ctx, dt, state.playbackRate || 1.0);
+    this._drawBackground(ctx, dt, ambientRate);
     this._drawLanes(ctx);
     this._drawJudgmentLine(ctx, state.mode);
 
@@ -286,6 +282,10 @@ export class MagicTilesRenderer {
     this._drawProgressHUD(ctx, state);
     this._drawScoreAndJudgment(ctx, state, dt);
     this._drawEndlessAndSpeedBanners(ctx, state);
+
+    if (state.continueTarget) {
+      this._drawContinuePromptBanner(ctx, state);
+    }
   }
 
   _drawBackground(ctx, dt, speedMult) {
@@ -430,10 +430,12 @@ export class MagicTilesRenderer {
   }
 
   _drawTiles(ctx, state) {
-    const { tiles, songTime, chart, failState } = state;
+    const { tiles, songTime, chart, failState, continueTarget } = state;
     const lw = this.laneWidth;
     const h = this.height;
     const padX = 1;
+    const targetIds = continueTarget ? continueTarget.tileIds : null;
+    const deferredTargets = [];
 
     for (let i = 0; i < tiles.length; i++) {
       const tile = tiles[i];
@@ -446,6 +448,11 @@ export class MagicTilesRenderer {
       const tw = lw - padX * 2;
       const th = Math.max(14, yBottom - yTop);
 
+      if (targetIds && targetIds.includes(tile.id)) {
+        deferredTargets.push({ tile, x, yTop, tw, th });
+        continue;
+      }
+
       const isFailedTile = failState && failState.tileId === tile.id;
 
       if (tile.type === 'long') {
@@ -454,6 +461,114 @@ export class MagicTilesRenderer {
         this._drawNormalTile(ctx, tile, x, yTop, tw, th, isFailedTile, failState);
       }
     }
+
+    // If waiting for Continue tap, subtly dim background tiles and spotlight the lowest target tile(s)
+    if (continueTarget && deferredTargets.length > 0) {
+      ctx.fillStyle = 'rgba(8, 11, 26, 0.28)';
+      ctx.fillRect(0, 0, this.width, this.height);
+
+      for (const item of deferredTargets) {
+        if (item.tile.type === 'long') {
+          this._drawLongTile(ctx, item.tile, item.x, item.yTop, item.tw, item.th, false, null);
+        } else {
+          this._drawNormalTile(ctx, item.tile, item.x, item.yTop, item.tw, item.th, false, null);
+        }
+        this._drawContinueTileHighlight(ctx, item, continueTarget);
+      }
+    }
+  }
+
+  _drawContinueTileHighlight(ctx, { tile, x, yTop, tw, th }, continueTarget) {
+    const t = continueTarget.elapsed || 0;
+    const pulse = 0.5 + 0.5 * Math.sin(t * 6.0);
+    const nudge = continueTarget.nudge || 0;
+    const cx = x + tw * 0.5;
+    const cy = tile.type === 'long' ? yTop + th - Math.min(th * 0.42, 72) : yTop + th * 0.5;
+
+    ctx.save();
+
+    // Expanding luminous halo pulse behind/around the target tile
+    ctx.shadowColor = nudge > 0.1 ? '#ffd847' : '#22e2ff';
+    ctx.shadowBlur = 16 + pulse * 14 + nudge * 12;
+    ctx.strokeStyle = nudge > 0.1 ? '#ffe36e' : `rgba(82, 236, 255, ${0.78 + pulse * 0.22})`;
+    ctx.lineWidth = 3.5 + nudge * 2;
+    ctx.strokeRect(x + 1.5, yTop + 1.5, tw - 3, th - 3);
+
+    // Subtle glowing inner sheen
+    const sheen = ctx.createLinearGradient(x, yTop, x, yTop + th);
+    sheen.addColorStop(0, `rgba(34, 226, 255, ${0.14 + pulse * 0.14})`);
+    sheen.addColorStop(1, `rgba(255, 216, 71, ${0.08 + pulse * 0.10})`);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = sheen;
+    ctx.fillRect(x + 2, yTop + 2, tw - 4, th - 4);
+
+    // Crisp "TAP" / "HOLD" label right inside the tile
+    const label = tile.type === 'long' ? 'HOLD' : 'TAP';
+    const scale = 1 + pulse * 0.08 + nudge * 0.14;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+    ctx.font = `900 ${Math.round(Math.min(24, tw * 0.27))}px "Titillium Web", -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = 'rgba(34, 226, 255, 0.9)';
+    ctx.shadowBlur = 10;
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+
+    // Bouncing downward pointer chevron right above the target tile
+    const bounceY = Math.sin(t * 7.2) * 6;
+    const arrowY = Math.max(120, yTop - 20 + bounceY);
+    ctx.fillStyle = '#ffe36e';
+    ctx.shadowColor = 'rgba(255, 216, 71, 0.85)';
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.moveTo(cx, arrowY + 11);
+    ctx.lineTo(cx - 11, arrowY - 3);
+    ctx.lineTo(cx + 11, arrowY - 3);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  _drawContinuePromptBanner(ctx, state) {
+    const ct = state.continueTarget;
+    if (!ct) return;
+
+    const cx = this.width * 0.5;
+    const y = Math.max(185, this.height * 0.30);
+    const rate = state.playbackRate || 1.0;
+
+    const mainText = ct.isLong
+      ? 'HOLD HIGHLIGHTED TILE TO CONTINUE'
+      : ct.isDouble
+        ? 'TAP HIGHLIGHTED TILES TO CONTINUE'
+        : 'TAP HIGHLIGHTED TILE TO CONTINUE';
+    const subText = rate > 1.01 ? `RESUMING AT ${rate.toFixed(2)}× SPEED` : 'RESUMING AT NORMAL SPEED';
+
+    ctx.save();
+    ctx.font = '900 13px "Titillium Web", -apple-system, sans-serif';
+    const boxW = Math.min(this.width - 28, Math.max(230, ctx.measureText(mainText).width + 36));
+    const boxH = 54;
+
+    ctx.fillStyle = 'rgba(10, 14, 30, 0.86)';
+    this._roundRect(ctx, cx - boxW * 0.5, y - boxH * 0.5, boxW, boxH, 16);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(82, 236, 255, 0.72)';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(mainText, cx, y - 9);
+
+    ctx.font = '800 11px "Titillium Web", -apple-system, sans-serif';
+    ctx.fillStyle = '#ffe36e';
+    ctx.fillText(subText, cx, y + 11);
+    ctx.restore();
   }
 
   _drawNormalTile(ctx, tile, x, yTop, tw, th, isFailedTile, failState) {
