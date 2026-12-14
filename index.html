@@ -129,12 +129,12 @@
 
         <ul id="master-stages-list" class="stage-list">
           <li data-stage="1"><span class="dot"></span>1. Stereo STFT &amp; Mid-Side / HPSS Separation</li>
-          <li data-stage="2"><span class="dot"></span>2. Variable-Tempo Beat &amp; Downbeat DP Tracking</li>
+          <li data-stage="2"><span class="dot"></span>2. Constant-Tempo Beat &amp; Downbeat Phase Lock</li>
           <li data-stage="3"><span class="dot"></span>3. Macro Song Structure (Intro / Verse / Chorus)</li>
           <li data-stage="4"><span class="dot"></span>4. Vocal Pitch, Rap Syllables &amp; Drum Salience</li>
           <li data-stage="5"><span class="dot"></span>5. Zero-Gap Beat Geometry &amp; Long-Tile Sustains</li>
           <li data-stage="6"><span class="dot"></span>6. Minimax Viterbi 4-Lane Ergonomic Choreography</li>
-          <li data-stage="7"><span class="dot"></span>7. Automated Phase-Anchor QA &amp; Self-Repair</li>
+          <li data-stage="7"><span class="dot"></span>7. Automated Phase-Anchor QA &amp; Anti-Stack Repair</li>
         </ul>
 
         <button id="btn-cancel-master" class="btn-ghost">Cancel</button>
@@ -215,6 +215,7 @@
         <p id="res-chart-meta" class="chart-meta-line"></p>
 
         <div class="modal-actions">
+          <button id="btn-continue" class="btn-continue hidden">CONTINUE</button>
           <button id="btn-retry" class="btn-primary">PLAY AGAIN</button>
           <button id="btn-back-home" class="btn-secondary">SONG LIBRARY</button>
         </div>
