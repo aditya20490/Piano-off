@@ -734,6 +734,25 @@ body {
   transition: transform 0.12s ease;
 }
 
+.btn-continue {
+  width: 100%;
+  padding: 14px 16px;
+  border-radius: 14px;
+  font-size: 0.94rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  border: none;
+  background: linear-gradient(135deg, #ffd847 0%, #ff8f3a 100%);
+  color: #1c0c00;
+  box-shadow: 0 6px 20px rgba(255, 184, 56, 0.38);
+  transition: transform 0.12s ease;
+}
+
+.btn-continue:active {
+  transform: scale(0.97);
+}
+
 .btn-primary {
   background: linear-gradient(135deg, #22e2ff 0%, #4d7cff 100%);
   color: #051122;
