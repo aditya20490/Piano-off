@@ -5,8 +5,9 @@
  *  - Strictly constant scroll speed within each speed tier
  *  - Tap ANY visible black tile anywhere on screen — never fail for tapping above the line
  *  - Runtime same-lane anti-stack sanitizer guarantees two tiles NEVER fuse in the same lane
- *    (even on previously cached charts!)
  *  - Full Star -> Endless Gap -> Crown live speed-up progression
+ *  - Continue / Revive flow: freezes on lowest pending tile with TAP/HOLD prompt, then
+ *    instantly resumes audio & scrolling at the exact same speed when tapped
  */
 
 const ENDLESS_GAP_SEC = 8.0;     // Breather gap after 3rd Star
@@ -59,11 +60,12 @@ export class MagicTilesGame {
 
     this.displaySongTime = 0;
 
-    this.phase = 'playing';
+    this.phase = 'playing';      // 'playing' | 'interlude' | 'waitingContinue'
     this.lap = 0;
     this.playbackRate = 1.0;
     this.interlude = null;
     this.speedBanner = null;
+    this.continueTarget = null;
 
     this.score = 0;
     this.combo = 0;
@@ -85,8 +87,23 @@ export class MagicTilesGame {
 
   _bindEvents() {
     this._onPointerDown = (e) => {
-      if (!this.running || this.paused || this.failState || this.ended || this.phase !== 'playing') return;
+      if (!this.running || this.paused || this.failState || this.ended) return;
       if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+
+      if (this.phase === 'waitingContinue') {
+        e.preventDefault();
+        try {
+          this.canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if capture unsupported
+        }
+        const lane = this.renderer.laneAtX(e.clientX);
+        const local = this.renderer.localCoords(e.clientX, e.clientY);
+        this._handleContinueInput(e.pointerId, lane, local.x, local.y, false);
+        return;
+      }
+
+      if (this.phase !== 'playing') return;
       e.preventDefault();
       try {
         this.canvas.setPointerCapture(e.pointerId);
@@ -114,9 +131,18 @@ export class MagicTilesGame {
     };
 
     this._onKeyDown = (e) => {
-      if (e.repeat || !this.running || this.paused || this.failState || this.ended || this.phase !== 'playing') return;
+      if (e.repeat || !this.running || this.paused || this.failState || this.ended) return;
       const lane = KEY_TO_LANE[e.code];
       if (lane === undefined) return;
+
+      if (this.phase === 'waitingContinue') {
+        e.preventDefault();
+        const cx = (lane + 0.5) * this.renderer.laneWidth;
+        this._handleContinueInput(e.code, lane, cx, this.renderer.hitLineY, true);
+        return;
+      }
+
+      if (this.phase !== 'playing') return;
       e.preventDefault();
       const cx = (lane + 0.5) * this.renderer.laneWidth;
       this._handleLaneDown(e.code, lane, cx, this.renderer.hitLineY, true);
@@ -156,6 +182,7 @@ export class MagicTilesGame {
     this.playbackRate = SPEED_TIERS.base;
     this.interlude = null;
     this.speedBanner = null;
+    this.continueTarget = null;
 
     this._buildLapTiles(0);
 
@@ -197,10 +224,6 @@ export class MagicTilesGame {
     this.tiles = this._sanitizeSameLaneStacks(rawTiles);
   }
 
-  /**
-   * Runtime anti-stack safeguard: guarantees NO two tiles in the same lane ever
-   * touch or fuse into what looks like a single Long Tile (heals cached charts too).
-   */
   _sanitizeSameLaneStacks(tiles) {
     if (!tiles || tiles.length < 2) return tiles;
     tiles.sort((a, b) => (a.time - b.time) || (a.lane - b.lane));
@@ -306,6 +329,7 @@ export class MagicTilesGame {
     this.ended = false;
     this.paused = false;
     this.failState = null;
+    this.continueTarget = null;
     this.phase = 'playing';
     this.lap = 0;
     this.playbackRate = SPEED_TIERS.base;
@@ -327,6 +351,178 @@ export class MagicTilesGame {
     this.running = true;
     this.lastFrameMs = performance.now();
     this._loop(this.lastFrameMs);
+  }
+
+  /* ==================== CONTINUE / REVIVE FLOW ==================== */
+  canContinue() {
+    if (!this.chart || !this.tiles || this.tiles.length === 0) return false;
+    return this.tiles.some(
+      (t) => t.state === 'missed' || t.state === 'pending' || (t.state === 'holding' && t.holdProgress < 0.5)
+    );
+  }
+
+  /**
+   * Freezes the playfield right on the lowest unhit tile and highlights it.
+   * Audio and scroll stay paused until the player explicitly taps that tile.
+   */
+  prepareContinue() {
+    if (!this.canContinue()) return false;
+
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.conductor.onEnded = null;
+    this.conductor.stop();
+
+    this.failState = null;
+    this.interlude = null;
+    this.speedBanner = null;
+    this.ended = false;
+    this.paused = false;
+    this.activePointers.clear();
+    this.activeKeys.clear();
+    this.recentLaneHits.fill(0);
+    this.renderer.wrongTileFlash = null;
+
+    // Restore any missed or interrupted hold tiles cleanly
+    for (const t of this.tiles) {
+      if (t.state === 'missed') {
+        t.state = 'pending';
+        t.holdProgress = 0;
+      } else if (t.state === 'holding') {
+        if (t.holdProgress >= 0.5) {
+          t.state = 'hit';
+          t.holdProgress = 1;
+        } else {
+          t.state = 'pending';
+          t.holdProgress = 0;
+        }
+      }
+    }
+
+    // Locate the lowest (earliest) pending tile
+    const primary = this.tiles.find((t) => t.state === 'pending');
+    if (!primary) return false;
+
+    const targetTiles = [primary];
+    if (primary.groupId !== null) {
+      for (const t of this.tiles) {
+        if (t.id !== primary.id && t.groupId === primary.groupId && t.state === 'pending') {
+          targetTiles.push(t);
+        }
+      }
+    }
+
+    // Park the lowest pending tile right on the judgment line
+    this.displaySongTime = primary.time;
+    this.sectionPhase = this._getSectionPhaseAt(this.displaySongTime);
+    const duration = Math.max(1, this.chart.duration || this.conductor.getDuration() || 1);
+    this._updateMilestones(this.displaySongTime, duration, true);
+
+    this.phase = 'waitingContinue';
+    this.continueTarget = {
+      primaryTile: primary,
+      tiles: targetTiles,
+      tileIds: targetTiles.map((t) => t.id),
+      isLong: primary.type === 'long',
+      isDouble: targetTiles.length > 1,
+      elapsed: 0,
+      nudge: 0
+    };
+
+    this.running = true;
+    this.lastFrameMs = performance.now();
+    this._loop(this.lastFrameMs);
+    return true;
+  }
+
+  _handleContinueInput(inputId, lane, localX, localY, isKeyboard) {
+    if (!this.continueTarget) return;
+
+    const songTime = this.displaySongTime;
+    let matched = null;
+
+    for (const t of this.continueTarget.tiles) {
+      if (t.lane !== lane) continue;
+      if (isKeyboard) {
+        matched = t;
+        break;
+      }
+      const yBottom = this.renderer.timeToY(t.time, songTime, this.chart);
+      const yTop = this.renderer.timeToY(t.endTime, songTime, this.chart);
+      if (localY >= yTop - 65 && localY <= yBottom + 75) {
+        matched = t;
+        break;
+      }
+    }
+
+    // Tapping outside the highlighted tile never fails — gently pulse the target tile to guide the thumb
+    if (!matched) {
+      this.continueTarget.nudge = 1.0;
+      this.renderer.triggerLanePulse(this.continueTarget.primaryTile.lane, 0.75);
+      return;
+    }
+
+    const resumeTile = this.continueTarget.primaryTile;
+    const nowMs = performance.now();
+    const map = isKeyboard ? this.activeKeys : this.activePointers;
+
+    // Exit frozen Continue state and register this tap cleanly as PERFECT
+    this.continueTarget = null;
+    this.phase = 'playing';
+
+    const yBottom = this.renderer.timeToY(matched.time, songTime, this.chart);
+    const yTop = this.renderer.timeToY(matched.endTime, songTime, this.chart);
+    const th = Math.max(14, yBottom - yTop);
+    const laneLeft = lane * this.renderer.laneWidth;
+
+    matched.tapRelX = Math.max(0.2, Math.min(0.8, (localX - laneLeft) / this.renderer.laneWidth));
+    matched.tapRelY = Math.max(0.22, Math.min(0.78, (localY - yTop) / th));
+
+    this.combo += 1;
+    if (this.combo > this.maxCombo) this.maxCombo = this.combo;
+    this.counts.perfect += 1;
+
+    const comboBonus = Math.min(4, Math.floor(this.combo / 25));
+    const doubleBonus = matched.type === 'double' ? 1 : 0;
+    const endlessBonus = this.lap >= 1 ? this.lap : 0;
+    this.score += 3 + comboBonus + doubleBonus + endlessBonus;
+
+    if (matched.type === 'long') {
+      matched.state = 'holding';
+      matched.holdProgress = 0.08;
+      matched.holdStartSongTime = resumeTile.time;
+      map.set(inputId, { lane, tile: matched, lastTickSongTime: resumeTile.time });
+    } else {
+      matched.state = 'hit';
+      matched.hitAtMs = nowMs;
+      this.recentLaneHits[lane] = nowMs;
+      map.set(inputId, { lane, tile: null, lastTickSongTime: resumeTile.time });
+    }
+
+    this.renderer.spawnHitFeedback({
+      lane,
+      y: isKeyboard ? this.renderer.hitLineY : localY,
+      grade: 'PERFECT',
+      combo: this.combo,
+      isLongTick: false
+    });
+
+    // Launch audio immediately at the exact same speed & latency-compensated position
+    const totalOffsetSec = this.conductor.getHardwareLatencySec() + (this.conductor.manualOffsetMs / 1000);
+    const startAtSec = resumeTile.time + totalOffsetSec * this.playbackRate;
+
+    this.conductor.onEnded = () => {
+      if (this.running && !this.failState && !this.ended && this.phase === 'playing') {
+        this._enterInterlude();
+      }
+    };
+
+    this.conductor.start({
+      playbackRate: this.playbackRate,
+      startAtSec
+    });
   }
 
   pause() {
@@ -357,6 +553,7 @@ export class MagicTilesGame {
   stop() {
     this.running = false;
     this.paused = false;
+    this.continueTarget = null;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -400,6 +597,11 @@ export class MagicTilesGame {
 
     if (this.failState) {
       this._updateFailRollback(dtSec);
+    } else if (this.phase === 'waitingContinue') {
+      if (this.continueTarget) {
+        this.continueTarget.elapsed += dtSec;
+        this.continueTarget.nudge = Math.max(0, this.continueTarget.nudge - dtSec * 4.2);
+      }
     } else if (this.phase === 'interlude') {
       this._updateInterlude(dtSec);
     } else {
@@ -414,21 +616,26 @@ export class MagicTilesGame {
   }
 
   _updateGameplay(dtSec) {
-    const hwSongTime = this.conductor.getSongTime();
-
     const predicted = this.displaySongTime + dtSec * this.playbackRate;
-    const drift = hwSongTime - predicted;
-    if (Math.abs(drift) > 0.045) {
-      this.displaySongTime = hwSongTime;
+
+    if (this.conductor.isPlaying) {
+      const hwSongTime = this.conductor.getSongTime();
+      const drift = hwSongTime - predicted;
+      const maxSmoothDrift = 0.065 * this.playbackRate;
+      if (Math.abs(drift) > maxSmoothDrift) {
+        this.displaySongTime = hwSongTime;
+      } else {
+        this.displaySongTime = predicted + drift * 0.25;
+      }
     } else {
-      this.displaySongTime = predicted + drift * 0.25;
+      this.displaySongTime = predicted;
     }
 
     const songTime = this.displaySongTime;
     const duration = Math.max(1, this.chart.duration || this.conductor.getDuration() || 1);
 
     this.sectionPhase = this._getSectionPhaseAt(songTime);
-    this._updateMilestones(songTime, duration);
+    this._updateMilestones(songTime, duration, false);
     this._updateActiveHolds(songTime);
 
     const screenH = this.renderer.height;
@@ -454,12 +661,13 @@ export class MagicTilesGame {
 
     const lastTileEnd = this.tiles.length > 0 ? this.tiles[this.tiles.length - 1].endTime : duration;
     const lapEndTime = Math.max(duration - 0.05, lastTileEnd + 0.35);
-    if (hwSongTime >= Math.min(duration - 0.04, lapEndTime)) {
+    const checkTime = this.conductor.isPlaying ? this.conductor.getSongTime() : songTime;
+    if (checkTime >= Math.min(duration - 0.04, lapEndTime)) {
       this._enterInterlude();
     }
   }
 
-  _updateMilestones(songTime, duration) {
+  _updateMilestones(songTime, duration, silent = false) {
     const lapFrac = Math.max(0, Math.min(1, songTime / duration));
 
     if (this.lap === 0) {
@@ -473,15 +681,15 @@ export class MagicTilesGame {
     if (this.lap === 1) {
       this.progress = 0.50 + lapFrac * 0.50;
 
-      if (lapFrac >= 0.33 && this.crowns < 1) {
+      if (!silent && lapFrac >= 0.33 && this.crowns < 1) {
         this.crowns = 1;
         this._applyLiveSpeedBoost(SPEED_TIERS.crown1, 'CROWN 1');
       }
-      if (lapFrac >= 0.66 && this.crowns < 2) {
+      if (!silent && lapFrac >= 0.66 && this.crowns < 2) {
         this.crowns = 2;
         this._applyLiveSpeedBoost(SPEED_TIERS.crown2, 'CROWN 2');
       }
-      if (lapFrac >= 0.985 && this.crowns < 3) {
+      if (!silent && lapFrac >= 0.985 && this.crowns < 3) {
         this.crowns = 3;
       }
       return;
@@ -916,6 +1124,9 @@ export class MagicTilesGame {
   _buildResult(cleared) {
     return {
       cleared,
+      canContinue: this.canContinue(),
+      playbackRate: this.playbackRate,
+      lap: this.lap,
       score: this.score,
       stars: this.stars,
       crowns: this.crowns,
@@ -941,6 +1152,7 @@ export class MagicTilesGame {
       playbackRate: this.playbackRate,
       interlude: this.interlude,
       speedBanner: this.speedBanner,
+      continueTarget: this.continueTarget,
       failState: this.failState
     };
   }
